@@ -10,7 +10,7 @@
 
 - [茅台中文简报](samples/a-600519-2025h1-zh.md)
 - [腾讯中文简报](samples/hk-00700-hk-2025h1-zh.md)
-- [英文样例及来源记录](samples/manifest.json)
+- [中英文样例及财报原文](samples/README.md) · [来源记录](samples/manifest.json)
 
 样例是历史生成结果，不能代表当前投资观点或实时生成速度；程序校验不能替代对原始财报的人工核验。
 
