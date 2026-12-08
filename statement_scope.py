@@ -18,7 +18,7 @@ def statement_segments(pages):
         start = 0
         for index, line in enumerate(lines):
             stripped = re.sub(r"^[\s\d一二三四五六七八九十、.)]+", "", line).strip()
-            match = re.fullmatch(r"(合并|合併|綜合|综合|母公司)(资产负债|資產負債|财务状况|財務狀況|利润|利潤|损益|損益|收益|现金流量|現金流量)表(?:[（(]续[）)])?", stripped)
+            match = re.fullmatch(r"(合并|合併|綜合|综合|母公司)(资产负债|資產負債|财务状况|財務狀況|利润|利潤|损益|損益|收益|现金流量|現金流量)表(?:[（(][续續][）)])?", stripped)
             if match:
                 if index > start:
                     segments.append({"page": page.page, "start": start, "end": index, "scope": scope, "kind": kind, "title_page": title_page, "unit": unit, "lines": lines[start:index]})

@@ -81,3 +81,12 @@ def test_tencent_unit_after_opening_cash_is_not_dropped():
     text = '现金桥：期初现金及现金等价物132,519百万元＋经营净流入151,265－投资净流出72,407－融资净流出30,111＋汇兑收益791＝期末182,057百万元，勾稽一致。'
     assert not displayed_cash_bridge_issues(text)
     assert displayed_cash_bridge_issues(text.replace('期末182,057', '期末182,058'))
+
+
+def test_traditional_continuation_heading_sets_scope():
+    pages = [
+        SimpleNamespace(page=1, text="母公司利潤表"),
+        SimpleNamespace(page=2, text="合併利潤表（續）"),
+    ]
+    segment = statement_segments(pages)[-1]
+    assert (segment["scope"], segment["kind"], segment["title_page"]) == ("consolidated", "income", 2)
