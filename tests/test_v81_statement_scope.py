@@ -90,3 +90,11 @@ def test_traditional_continuation_heading_sets_scope():
     ]
     segment = statement_segments(pages)[-1]
     assert (segment["scope"], segment["kind"], segment["title_page"]) == ("consolidated", "income", 2)
+
+
+def test_traditional_income_metrics_keep_their_distinct_labels():
+    for label, expected in [("營業利潤", "营业利润"), ("利潤總額", "利润总额"),
+                            ("資產減值損失", "资产减值损失"), ("淨利潤", "净利润")]:
+        page = SimpleNamespace(page=1, text=f"合併利潤表\n{label} 12,345")
+        record, = income_records([page])
+        assert (record["kind"], record["current"]) == (expected, Decimal("12345"))

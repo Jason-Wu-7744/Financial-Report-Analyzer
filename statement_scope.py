@@ -52,17 +52,22 @@ def statement_scope_context(pages, selected_pages=None, max_chars=7000):
 
 
 def income_records(pages):
+    metric_names = (
+        ("营业利润", "營業利潤"), ("利润总额", "利潤總額"),
+        ("资产减值损失", "資產減值損失"), ("净利润", "淨利潤"),
+    )
     records = []
     for segment in statement_segments(pages):
         if segment["kind"] != "income":
             continue
         lines = segment["lines"]
         for index, line in enumerate(lines):
-            if not re.search(r"(?:净利润|淨利潤|营业利润|營業利潤|利润总额|利潤總額|资产减值损失|資產減值損失)", line):
+            metric = next((name for name, traditional in metric_names
+                           if name in line or traditional in line), None)
+            if metric is None:
                 continue
             if any(word in line for word in ("归属于", "歸屬於", "持续经营", "持續經營", "终止经营", "終止經營")):
                 continue
-            metric = next((name for name in ("营业利润", "利润总额", "资产减值损失", "净利润") if name in line), "净利润")
             row = "\n".join(lines[index:index+4])
             # Avoid the ordinal 五/四 prefix and include the next wrapped amount line.
             numbers = re.findall(r"(?<![\d.])-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![\d.])-?\d{4,}(?:\.\d+)?", row)
