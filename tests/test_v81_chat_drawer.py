@@ -73,6 +73,8 @@ def test_company_drawer_supports_followups_report_identity_and_reopening(tmp_pat
     # the first annual report just because ticker/name are identical.
     at.button(key='llm_pick_1_000089_深圳机场').click().run()
     assert not at.exception
+    at.toggle(key='_web_search_toggle').set_value(True).run()
+    assert at.session_state['llm_web_search']
     assert at.session_state['llm_active_company_key'] == report_chat_key(items[1])
     assert len(at.chat_input) == 1
     at.chat_input[0].set_value('What drove revenue?').run()
@@ -97,6 +99,7 @@ def test_company_drawer_supports_followups_report_identity_and_reopening(tmp_pat
     assert not at.exception and len(at.chat_input) == 0
     at.button(key='llm_drawer_toggle').click().run()
     assert not at.exception and len(at.chat_input) == 1
+    assert at.toggle(key='_web_search_toggle').value and at.session_state['llm_web_search']
     assert len(at.session_state['llm_chat_messages']) == 4
     at.button(key='llm_pick_1_000089_深圳机场').click().run()
     assert len(at.session_state['llm_chat_messages']) == 4

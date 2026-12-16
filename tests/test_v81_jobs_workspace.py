@@ -33,7 +33,7 @@ def test_worker_resumes_only_failed_phase(tmp_path, monkeypatch):
     i18n.configure('zh')
     monkeypatch.setattr(job_worker, 'ROOT', tmp_path)
     monkeypatch.setattr(cninfo, 'load_cninfo_metadata', lambda *args: {'source_url': 'https://example.org/filing.pdf'})
-    monkeypatch.setattr(engine, 'extract_pdf_pages', lambda *args: [engine.ExtractedPage(1, '合并现金流量表\n经营现金流 100', 1)])
+    monkeypatch.setattr(engine, 'extract_pdf_pages', lambda *args: [engine.ExtractedPage(1, 'Example Corp 2025年半年度报告\n合并现金流量表\n经营现金流 100', 1)])
     pdf = tmp_path / 'source.pdf'
     pdf.write_bytes(b'%PDF-test')
     item = {'stock_code': '600519', 'company_name': 'Example Corp', 'report_year': 2025,
@@ -81,7 +81,8 @@ def test_worker_retries_english_export_without_regenerating_research(tmp_path, m
     monkeypatch.setattr(screening_engine, 'screen_full', lambda **k: (_ for _ in ()).throw(AssertionError('risk rerun')))
     monkeypatch.setattr(cninfo, 'load_cninfo_metadata', lambda *a: {})
     pdf = tmp_path / 'source.pdf'
-    pdf.write_bytes(b'%PDF-test')
+    # Translation-only retries must survive expiry of the PDF cache.
+    monkeypatch.setattr(cninfo, 'download_reports_for_rows', lambda *a: (_ for _ in ()).throw(AssertionError('unexpected download')))
     markdown = tmp_path / 'canonical.md'
     markdown.write_text('# Valid source report', encoding='utf-8')
     item = {'stock_code': '600519', 'company_name': 'Example Corp', 'report_year': 2025,

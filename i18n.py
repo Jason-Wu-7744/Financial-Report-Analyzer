@@ -11,6 +11,8 @@ import logging
 import re
 import threading
 
+from simplified_chinese import SUMMARY_FIELDS, simplified_artifact, simplify_summary
+
 LOGGER = logging.getLogger(__name__)
 
 LANGUAGE = ContextVar('filing_language', default='zh')
@@ -24,7 +26,7 @@ REPLACEMENTS = sorted(CATALOG, key=len, reverse=True)
 
 # The revision is part of every persisted English export key. A translation
 # validated under older rules must not silently bypass stronger checks.
-TRANSLATION_REVISION = 'v81-financial-context-11'
+TRANSLATION_REVISION = 'v81-financial-context-13'
 ENGLISH_SYSTEM_NAME = 'Financial Report Screening and Analysis System'
 FINANCIAL_TRANSLATION_TERMS = {
     '目标公司致命风险排雷报告': 'Company Critical Risk Screening Report',
@@ -148,6 +150,9 @@ FINANCIAL_TRANSLATION_TERMS = {
     '第二支柱': 'Pillar Two',
     '原币单位': 'original reporting currency and unit of measure',
     '原幣單位': 'original reporting currency and unit of measure',
+    '币种单位语义': 'the meaning of currencies and units of measure',
+    '幣種單位語義': 'the meaning of currencies and units of measure',
+    'i茅台': 'iMoutai',
     '金额保留原币单位，不能以此等式直接判断可用现金；': 'Amounts retain their original reporting currency and unit of measure; this equation alone cannot determine available cash;',
     '金額保留原幣單位，不能以此等式直接判斷可用現金；': 'Amounts retain their original reporting currency and unit of measure; this equation alone cannot determine available cash;',
     '企業及機構理財業務': 'Corporate and Institutional Banking',
@@ -200,11 +205,34 @@ _FIGURE_PATTERN = r'[-+−]?\d+(?:,\d{3})*(?:\.\d+)?%?'
 _URL_PATTERN = r'https?://[^\s<>\)\]，。；）*`|]+'
 _CURRENCY_PATTERN = '|'.join(map(re.escape, sorted(_CURRENCIES, key=len, reverse=True)))
 _UNIT_PATTERN = '|'.join(map(re.escape, sorted(_AMOUNT_UNITS, key=len, reverse=True)))
-_DATE_PATTERN = re.compile(r'\d{4}年\d{1,2}月\d{1,2}日|\d{1,2}月\d{1,2}日|\d{4}-\d{2}-\d{2}|\d+(?:\.\d+)?%?(?:至|到|—|–|-)\d+(?:\.\d+)?%?')
-_PDF_CITATION_PATTERN = re.compile(r'\[(?=[^\]\n]*PDF第)[^\]\n]+\]')
+# A change in percent followed by a monetary amount is not a percentage
+# range. Never consume the leading digits of a comma-grouped amount.
+_DATE_PATTERN = re.compile(
+    r'\d{4}年\d{1,2}月\d{1,2}日|\d{1,2}月\d{1,2}日|\d{4}-\d{2}-\d{2}'
+    r'|\d+(?:\.\d+)?%(?:至|到|—|–|-)\d+(?:\.\d+)?%'
+    r'|\d+(?:\.\d+)?(?:至|到|—|–|-)\d+(?:\.\d+)?%?(?!\d|[,.]\d)'
+)
+_PDF_CITATION_PATTERN = re.compile(r'\[(?=[^\[\]\n]*PDF第)[^\[\]\n]+\]')
+_ENGLISH_PAGE_LIST = re.compile(
+    r'(?:Current filing|Prior filing|Filing) PDF pp?\. \d+(?:(?:, | to |[–—-])\d+)*'
+)
+_INLINE_PAGES = re.compile(
+    r'(?:本期|上期|前期)?(?:财报|財報)?PDF第\d+(?:[页頁]?[、,，至–—-]第?\d+)*[页頁]'
+)
 
 
 def english_pdf_citation(value):
+    # Attribution and repeated page markers can occur inside the same citation.
+    value = value.replace('頁', '页').replace('財報', '财报')
+    value = re.sub(r'(?<=\d)页\s*[、,，；;]\s*第(?=\d)', '、', value)
+    value = re.sub(r'(?<=\d)页\s*[至–—-]\s*第(?=\d)', '至', value)
+    value = re.sub(r'模型[计計]算', 'model calculation', value)
+    value = re.sub(r'待人工[复覆]核', 'pending manual review', value)
+    value = re.sub(r'截[断斷]', ' (truncated)', value)
+    value = re.sub(r'毛利率[为為](?=model calculation)', 'gross margin from ', value)
+    value = re.sub(r'[单單]位[：:]?\s*([万萬亿億百千]+元)', lambda m: 'unit: ' + _AMOUNT_UNITS.get(m[1], m[1]), value)
+    value = re.sub(r'(百[万萬]元|[亿億万萬千]元)口[径徑]', lambda m: 'in ' + _AMOUNT_UNITS[m[1]], value)
+    value = value.replace('，', ', ')
     def part(match):
         label={'本期':'Current filing','上期':'Prior filing','前期':'Prior filing'}.get(match.group(1),'Filing')
         pages=match.group(2).replace('、',', ').replace('至',' to ')
@@ -332,6 +360,8 @@ def protected_translation_input(value, *, financial_context=False):
             financial_terms[unit+currency] = _CURRENCIES[currency] + ' ' + _AMOUNT_UNITS[unit]
     if financial_context:
         terms_pattern = '|'.join(map(re.escape, sorted(financial_terms, key=len, reverse=True)))
+        pattern += '|' + _INLINE_PAGES.pattern
+        pattern += r'|(?<!\d)(?:19|20)\d{2}(?:H[12]|Q[1-4])(?!\d)'
         pattern += r'|(?<![A-Za-z0-9])[HCQ]\d{1,2}(?![A-Za-z0-9])|' + _PDF_CITATION_PATTERN.pattern + '|' + _DATE_PATTERN.pattern + '|' + _MONEY_PATTERN.pattern + '|' + terms_pattern
     pattern += r'|[（(]' + _FIGURE_PATTERN + r'[）)]|' + _FIGURE_PATTERN + r'|[①-⑳]'
     tokens = ProtectedTranslationTokens()
@@ -344,8 +374,13 @@ def protected_translation_input(value, *, financial_context=False):
             if index < 0: break
         tag = '__KEEP_' + letters + '__'
         original_literal = literal = match.group()
-        if financial_context and _PDF_CITATION_PATTERN.fullmatch(literal):
+        if financial_context and (_PDF_CITATION_PATTERN.fullmatch(literal) or _INLINE_PAGES.fullmatch(literal)):
             literal = english_pdf_citation(literal)
+            if HAN.search(literal) and _PDF_CITATION_PATTERN.fullmatch(original_literal):
+                # Free-form filing notes must be translated, not frozen in Chinese.
+                # Lock only the page lists and individual facts in that bracket.
+                inner = pattern.replace(_PDF_CITATION_PATTERN.pattern, r'(?!)')
+                return re.sub(inner, replace, original_literal)
         elif financial_context and _DATE_PATTERN.fullmatch(literal):
             literal = literal.replace('年','/').replace('月','/').replace('日','').replace('至',' to ').replace('到',' to ')
         elif financial_context and _MONEY_PATTERN.fullmatch(literal):
@@ -449,6 +484,8 @@ def restore_translation_tokens(value, tokens):
 
 def normalize_english_grammar(value, *, hsbc_context=False):
     """Repair narrow observed grammar forms without changing financial facts."""
+    value=re.sub(r'\b(risk) risk screening\b',r'\1 screening',value,flags=re.IGNORECASE)
+    value=re.sub(r'(?<![\d.,])1 items\b','1 item',value)
     value=re.sub(r'\bmay also partly came from\b','may also partly come from',value)
     value=re.sub(r'\bmay leading to\b','may lead to',value)
     value=value.replace("the current period's not obtained itemized details",
@@ -525,7 +562,9 @@ def translation_validation_errors(source, translated):
     if han_count >= 20 and len(re.sub(r'\s+', '', translated)) < max(12, han_count // 2):
         errors.append('translation appears materially truncated')
     if numeric_tokens(source) != numeric_tokens(translated): errors.append('numeric literals changed')
-    if protected_tokens(source) != protected_tokens(translated): errors.append('references changed')
+    mixed_note = any(HAN.search(english_pdf_citation(m.group())) for m in _PDF_CITATION_PATTERN.finditer(source))
+    if protected_tokens(source, pages_only=mixed_note) != protected_tokens(translated, pages_only=mixed_note):
+        errors.append('references changed')
     # 扣非 is profit EXCLUDING non-recurring items, never non-recurring profit.
     # Numeric integrity alone cannot catch this economically opposite meaning.
     def exclusion_count(value):
@@ -609,8 +648,10 @@ def translation_plan(source, limit=160):
             if start<len(part): sentences.append(part[start:])
             for sentence in sentences:
                 while len(sentence)>limit or len(protected_translation_input(sentence,financial_context=True)[1].fact_keys)>16:
+                    spans = [m.span() for m in _INLINE_PAGES.finditer(sentence)]
                     cuts=[match.start() for match in re.finditer('，|、',sentence[:limit])
-                          if sentence[:match.start()].count('[')==sentence[:match.start()].count(']')
+                          if not any(a <= match.start() < b for a,b in spans)
+                          and sentence[:match.start()].count('[')==sentence[:match.start()].count(']')
                           and len(protected_translation_input(sentence[:match.start()+1],financial_context=True)[1].fact_keys)<=16]
                     if not cuts: break
                     cut=cuts[-1]
@@ -988,6 +1029,8 @@ class EnglishTranslator:
                                attempt+1, len(text), len(result or ''), ','.join(errors))
                 translation_response_diagnostics(response,data)
                 instruction += ' Previous translation failed validation: ' + ', '.join(errors) + '. Preserve factual marker order, original paragraphs/cells, all financial context and Markdown rows; use English only.'
+                if 'untranslated Chinese' in errors:
+                    instruction += ' Romanize brand names, slogans and quoted product labels. Do not include original Chinese in parentheses, quotes or notes.'
             if not protocol_value:
                 raise TranslationError('The translation provider returned an invalid response format twice. Please retry translation; no untranslated output was published.')
             # If a dense table loses a marker, retry smaller complete lines.
@@ -1054,6 +1097,7 @@ class EnglishTranslator:
                 'Use the glossary only to understand meaning; never replace a marker with its glossary value.'
             )
             protocol_values={}
+            order_failures=set()
             for attempt in range(2):
                 response=client.chat.completions.create(model=self.model,temperature=0,max_tokens=12000,
                     **translation_api_options(self.model, self.base_url),
@@ -1073,6 +1117,10 @@ class EnglishTranslator:
                     key=str(i)
                     if key in checked: continue
                     protocol_values[key]=translation_response_value(raw_items.get(key,''),masked_batch[i][1])
+                    # A later retry may drop a marker. Remember eligibility only,
+                    # never any provider text. Recovery uses the original spans.
+                    if only_factual_marker_order_changed(protocol_values[key],masked_batch[i][1]):
+                        order_failures.add(key)
                     data[key]=restore_translation_tokens(protocol_values[key],masked_batch[i][1]) if protocol_values[key] else ''
                 for i, source in enumerate(batch):
                     translated = data.get(str(i))
@@ -1094,12 +1142,12 @@ class EnglishTranslator:
                 failed_ids=[str(i) for i,source in enumerate(batch) if translation_validation_errors(source,data.get(str(i)))]
                 for key,translated in checked.items():
                     self._remember(batch[int(key)],preserve_boundary_whitespace(batch[int(key)],translated))
-                # Recover only a small minority with every marker present and
-                # in its original scope. Never reorder a returned translation:
-                # translate its original prose spans and insert original facts.
-                order_only_ids=[key for key in failed_ids if only_factual_marker_order_changed(protocol_values.get(key),masked_batch[int(key)][1])]
-                if (order_only_ids and len(order_only_ids)<=16
-                        and (len(order_only_ids)==1 or len(order_only_ids)*4<=len(batch))):
+                # A short final batch can be dense with figures. Bound recovery
+                # by the number of eligible items and the two request budgets,
+                # not by the proportion of failures in that particular batch.
+                # Never reorder a provider translation or trust its figures.
+                order_only_ids=[key for key in failed_ids if key in order_failures]
+                if 0 < len(order_only_ids) <= 16:
                     LOGGER.warning('English fixed-fact recovery selected: failed_items=%d checked_items=%d',len(order_only_ids),len(checked))
                     for key in order_only_ids:
                         index=int(key)
@@ -1145,7 +1193,7 @@ def localize_tree(value, *, translate_keys=False):
     return value
 
 def localize_summary(result):
-    if not english(): return result
+    if not english(): return simplify_summary(result)
     result = dict(result)
     # These two presentation fields restate already validated rule outcomes;
     # the complete Markdown/Word/JSON reports still use strict translation.
@@ -1153,8 +1201,8 @@ def localize_summary(result):
     if risk_note is not None:
         if 'note' in result: result['note'] = risk_note
         if 'message' in result: result['message'] = risk_note
-    prefetch([result.get(key,'') for key in ('headline','driver','business','summary','substance','screening_note','message','note')])
-    for key in ('headline', 'driver', 'business', 'summary', 'substance', 'screening_note', 'message', 'note'):
+    prefetch([result.get(key,'') for key in SUMMARY_FIELDS])
+    for key in SUMMARY_FIELDS:
         if key in result: result[key] = translate(result[key])
     # Preserve canonical status and report_type for business logic and retrieval.
     result['language'] = 'en'
@@ -1298,7 +1346,8 @@ def repair_english_cache(path):
 
 def localize_artifact(path):
     path = Path(path)
-    if not english() or not path.is_file(): return path
+    if not path.is_file(): return path
+    if not english(): return simplified_artifact(path)
     if path.parent.name == '.english' and re.fullmatch(r'report_[0-9a-f]{20}_en\.[a-z]+', path.name):
         return repair_english_cache(path)
     raw = path.read_bytes()
@@ -1343,11 +1392,21 @@ def localize_artifact(path):
         raise TranslationError('This file type does not yet support English export.')
     return repair_english_cache(target)
 
+def _localize_generated_files(result):
+    for key in ('path', 'docx_path', 'json_path'):
+        if result.get(key):
+            result[key] = str(localize_artifact(result[key]))
+    if result.get('filename') and result.get('path'):
+        result['filename'] = Path(result['path']).name
+    return result
+
+
 def localized_generation(function):
     @wraps(function)
     def run(*args, **kwargs):
         result = function(*args, **kwargs)
-        if not english(): return result
+        if not english():
+            return _localize_generated_files(simplify_summary(result))
         from source_status import source_unavailable, localize_source_failure
         if source_unavailable(result):
             return localize_source_failure(result)
@@ -1358,7 +1417,7 @@ def localized_generation(function):
             result = localize_summary(result)
         except TranslationError as error:
             result = dict(canonical_result)
-            for field in ('headline','driver','business','summary','substance','screening_note','message','note'):
+            for field in SUMMARY_FIELDS:
                 if field in result: result[field] = str(error)
             for field in ('path','docx_path','json_path'):
                 if field in result: result[field] = ''
@@ -1366,21 +1425,16 @@ def localized_generation(function):
             if 'screening_conclusion' in result: result['screening_conclusion']='未完成'
             if 'conclusion' in result: result['conclusion']='未完成'
             return result
-        for key in ('path','docx_path','json_path'):
-            if result.get(key):
-                try:
-                    result[key] = str(localize_artifact(result[key]))
-                except TranslationError as error:
-                    result = canonical_translation_result(result)
-                    for artifact_key in ('path','docx_path','json_path'):
-                        if artifact_key in result: result[artifact_key] = ''
-                    result.update(status='失败', retryable=True, language='en', translation_failed=True, message=str(error), canonical_result=canonical_result)
-                    if 'screening_conclusion' in result: result['screening_conclusion']='未完成'
-                    if 'conclusion' in result: result['conclusion']='未完成'
-                    return result
-        if result.get('filename') and result.get('path'):
-            result['filename']=Path(result['path']).name
-        return result
+        try:
+            return _localize_generated_files(result)
+        except TranslationError as error:
+            result = canonical_translation_result(result)
+            for artifact_key in ('path','docx_path','json_path'):
+                if artifact_key in result: result[artifact_key] = ''
+            result.update(status='失败', retryable=True, language='en', translation_failed=True, message=str(error), canonical_result=canonical_result)
+            if 'screening_conclusion' in result: result['screening_conclusion']='未完成'
+            if 'conclusion' in result: result['conclusion']='未完成'
+            return result
     return run
 
 
@@ -1389,7 +1443,7 @@ def english_demo_result(result):
     result = dict(result)
     code = str(result.get('stock_code') or 'DEMO')
     notice = 'DEMO ONLY: no model analysis was performed. Verify all metrics against the original filing.'
-    for key in ('headline', 'driver', 'business', 'summary', 'substance', 'screening_note', 'message', 'note'):
+    for key in SUMMARY_FIELDS:
         if key in result: result[key] = notice
     result['language'] = 'en'
     result['status'] = '需复核'
@@ -1429,20 +1483,28 @@ def bounded_blocks(text, limit=8000):
     return blocks
 
 
-def protected_tokens(text):
+def protected_tokens(text, *, pages_only=False):
     from collections import Counter
     normalized=_PDF_CITATION_PATTERN.sub(lambda match: english_pdf_citation(match.group()),text)
     matches=list(re.finditer(_URL_PATTERN+r'|\[S\d+\]|\b\d{5,6}\.(?:SH|SZ|BJ|HK)\b|\[(?=[^\]\n]*PDF pp?\. )[^\]\n]+\]', normalized))
-    found=[match.group() for match in matches]
+    found=[]
+    for match in matches:
+        value = match.group()
+        if pages_only and value.startswith('[') and 'PDF p' in value:
+            # Keep brackets, source period, order and grouping of every page.
+            refs = _ENGLISH_PAGE_LIST.findall(value)
+            if refs:
+                value = '[' + '; '.join(refs) + ']'
+        found.append(value)
     for match in re.finditer(r'(?<![A-Za-z0-9])[HCQ]\d{1,2}(?![A-Za-z0-9])', normalized):
         # A URL/citation is already protected as a whole. Do not separately
         # interpret an H1 path component as a framework risk reference.
         if any(other.start() <= match.start() < other.end() for other in matches):
             continue
-        # Conventional year-qualified half-year labels may gain a space in
+        # Conventional year-qualified half-year and quarter labels may gain a space in
         # English (2025H1 -> 2025 H1). Their numeric facts remain protected;
         # only standalone H1/H2 are framework references.
-        if match.group() in ('H1','H2') and re.search(r'(?<![A-Za-z0-9])(?:19|20)\d{2}\s*(?:年\s*)?(?:,\s*)?$',normalized[:match.start()]):
+        if match.group() in ('H1','H2','Q1','Q2','Q3','Q4') and re.search(r'(?<![A-Za-z0-9])(?:19|20)\d{2}\s*(?:年\s*)?(?:,\s*)?$',normalized[:match.start()]):
             continue
         found.append(match.group())
     # Sentence punctuation after a copied immutable URL is not part of its

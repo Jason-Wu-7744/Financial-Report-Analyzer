@@ -118,7 +118,11 @@ def displayed_cash_bridge_issues(markdown):
         for match in re.finditer(expression, paragraph):
             equation = match.group(0)
             lhs, rhs = equation.rsplit("=", 1)
-            # Remove descriptive labels, whitespace and grouping brackets only.
+            # In a labelled cash-flow row the filing can express an outflow
+            # with accounting parentheses, e.g. +投资(72,407). An explicit
+            # signed term such as +投资(-72,407) already carries the sign.
+            lhs = re.sub(r"([+\-]\s*[A-Za-z\u3400-\u9fff]+)\s*\(\s*(\d[\d,]*(?:\.\d+)?)\s*\)",
+                         r"\1-\2", lhs)
             clean = re.sub(r"[A-Za-z\u3400-\u9fff\s,()]", "", lhs)
             clean = clean.replace("+-", "-").replace("--", "+")
             if not re.fullmatch(r"[+-]?\d+(?:\.\d+)?(?:[+-]\d+(?:\.\d+)?){2,}", clean):

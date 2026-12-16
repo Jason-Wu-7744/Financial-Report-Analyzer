@@ -8,10 +8,12 @@ import unicodedata
 from datetime import date, datetime
 from html import escape
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from openai import OpenAI
 from hk_quality import HK_EXTRACTION_RULES, compact_risk_evidence
+from statement_scope import statement_segments
 
 
 SCREENING_DIR = Path(__file__).resolve().parent / "screening"
@@ -91,7 +93,8 @@ def _valid_and_disproof(check: dict) -> bool:
         return False
     if threshold != NUMERIC_AND_THRESHOLDS[cid] or ratio > threshold or numerator < 0:
         return False
-    if not math.isclose(numerator / denominator * 100, ratio, abs_tol=0.05):
+    actual = numerator / denominator * 100
+    if actual > threshold or not math.isclose(actual, ratio, abs_tol=0.05):
         return False
     return bool(disproof.get("period") and disproof.get("unit") and
                 _number_in_quote(numerator, disproof.get("numerator_quote") or "") and
@@ -109,10 +112,51 @@ def _evidence_quotes(check: dict) -> list[str]:
     return list(dict.fromkeys(quote for quote in quotes if quote.strip()))
 
 
+_RATIO_GUIDANCE = (
+    "Q1用合并负债合计/资产总计，不能用总资产减归母权益估算负债；"
+    "Q5用期末应收账款/本期累计营业收入，核对同币种、同单位、合并口径，中报不可用单季数。"
+    "对适用项，Q1≤80%或Q5≤40%时，若有直接原文，该项必须填已核验未触发、proof_type=and_condition_disproved、"
+    "disproven_condition和完整disproof。即使无两年趋势或一年以上账龄，也不改变已成立的反证。"
+    "分子分母各摘一段连续原文放在numerator_quote和denominator_quote，带原金额，不能拼接或翻译。"
+    "Q3仅有近三年累计合并净利润为非正数的直接原文时才可不适用，evidence_quote须包含期间、指标及金额。"
+    "只有本期、半年或归母利润，或缺三年累计口径时，Q3必须标证据不足。"
+)
+
+
+def _q3_nonpositive(check: dict, evidence_text: str | None = None) -> bool:
+    """A single-period amount or a statement of the threshold is not a three-year loss."""
+    proof = re.compile(
+        r"(?:近|最近|过去|過去)?[三3][个個]?(?:会计|會計|财务|財務)?年度?的?"
+        r"(?:合并|合併|綜合|综合)?累[计計](?:合并|合併|綜合|综合)?[净淨]利[润潤]"
+        r"(?:合[计計])?[为為:是]?(?:人民[币幣])?(?:[-−]\d+(?:\.\d+)?|0(?:\.0+)?|零|\(\d+(?:\.\d+)?\))"
+        r"(?![.\d%])"
+    )
+    quote = _quote_key(check.get("evidence_quote", ""))
+    if not proof.search(quote):
+        return False
+    if evidence_text is None:
+        return True
+    source = _quote_key(evidence_text)
+    # A quote truncated immediately after "0" cannot turn a positive 0.2 into zero.
+    return (bool(re.search(re.escape(quote) + r"(?![.\d%])", source))
+            and all(len(q) >= 8 and q in source for q in map(_quote_key, _evidence_quotes(check))))
+
+
+def _q3_gap(check):
+    return dict(check, outcome="证据不足", evidence_state="证据不足", proof_type="insufficient",
+                finding="无法从候选原文确认近三年累计合并净利润及经营现金流量净额，利润质量待补证。",
+                basis="须核对近三年合并报表，单期或归母净利润不能替代累计合并净利润。[S1]",
+                evidence_quote="", evidence_quotes=[], disproof={}, disproven_condition="")
+
+
 def validate_check_evidence(check: dict, evidence_text: str) -> dict:
     """Reject a positive evidence state when its quoted source was not supplied."""
     result = dict(check)
     state = str(result.get("evidence_state") or "证据不足")
+    if (str(result.get("id", "")).upper() == "Q3"
+            and _normalize_outcome(result.get("evidence_state") or result.get("outcome")) == "通过（不适用）"
+            and not _q3_nonpositive(result, evidence_text)):
+        return _q3_gap(result)
     if state in {"已核验未触发", "已核验触发"}:
         quotes = [_quote_key(quote) for quote in _evidence_quotes(result)]
         valid_quote = bool(quotes) and all(len(quote) >= 8 and quote in _quote_key(evidence_text) for quote in quotes)
@@ -413,6 +457,7 @@ def screen_fast(
         "OR红线：任一子条件已证明为真即可触发；要判未触发必须排除全部子条件，不能用一个子条件为假代替全项通过。"
         "AND反证时proof_type=and_condition_disproved，disproven_condition写被否定的必要条件，保留直接原文。"
         "Q1/Q4/Q5反证须加disproof{numerator,denominator,ratio_pct,threshold_pct,period,unit,numerator_quote,denominator_quote}，阈值分别80/50/40。"
+        f"{_RATIO_GUIDANCE}"
         "估值、涨跌幅、质押、减持若原文没有标记证据不足，不能把未查到视为通过。"
         "不适用须说明具体行业或数学原因；缺数据不是不适用。"
         "只输出 JSON："
@@ -677,6 +722,9 @@ def normalize_report(data: dict, *, company_name: str, stock_code: str, industry
     checks = []
     for cid in CHECK_ORDER:
         item = raw_checks.get(cid) or {}
+        if (cid == "Q3" and _normalize_outcome(item.get("evidence_state") or item.get("outcome")) == "通过（不适用）"
+                and not _q3_nonpositive(item)):
+            item = _q3_gap(item)
         supplied_ids = [sid for sid in (item.get("source_ids") or []) if sid in source_ids]
         ids = supplied_ids or [default_sid]
         finding = str(item.get("finding") or "").strip()
@@ -938,6 +986,53 @@ def try_build_docx(data: dict, output: Path) -> tuple[Path | None, str]:
         return None, str(error)
 
 
+def risk_prompt_evidence(text: str, max_chars: int = 32000) -> str:
+    """Keep direct rows on split statements, without summarizing or changing amounts."""
+    if len(text) <= max_chars:
+        return text
+    pages = [SimpleNamespace(page=int(num), text=body) for num, body in re.findall(
+        r"^=+\s*PDF第(\d+)页\s*=+[ \t]*\n(.*?)(?=^=+\s*PDF第\d+页\s*=+|\Z)", text, re.M | re.S)]
+    raw = {page.page: page.text.splitlines() for page in pages}
+    labels = (
+        r"[负負][债債](?:合[计計]|[总總][额額])|[总總][负負][债債]|totalliabilities",
+        r"[资資][产產][总總][计計额額]|[总總][资資][产產]|totalassets",
+        r"[应應]收[账帳賬]款|(?:accounts?|trade)receivables?",
+        r"[营營][业業]收入|收入|revenue",
+    )
+    groups = [[] for _ in labels]
+    for segment in statement_segments(pages):
+        if segment["scope"] == "parent_only":
+            continue
+        number = segment["page"]
+        lines = raw[number][segment["start"]:segment["end"]]
+        for index, line in enumerate(lines):
+            key = re.sub(r"[\s|*]+", "", line).lower()
+            key = re.sub(r"^(?:[一二三四五六七八九十\d]+[、.]|其中[:：])", "", key)
+            for group, label in zip(groups, labels):
+                if not re.match(rf"(?:{label})(?![率占比])", key):
+                    continue
+                excerpt = "\n".join(lines[max(0, index-1):index+3])
+                if not re.search(r"\d", "\n".join(lines[index:index+3])) or len(excerpt) > 900:
+                    continue
+                group.append((segment["scope"] != "consolidated", number, excerpt))
+    # Reserve at most one fifth of the original budget. Give each metric a
+    # first choice before allocating room to a second period/header variant.
+    retained = ""
+    for group in groups:
+        group.sort()
+    for rank in (0, 1):
+        for group in groups:
+            if len(group) <= rank:
+                continue
+            _, number, excerpt = group[rank]
+            block = f"\n===== PDF第{number}页 =====\n{excerpt}\n"
+            if block not in retained and len(retained) + len(block) <= max_chars // 5:
+                retained += block
+    if retained:
+        retained = "【Q1/Q5候选原文行，含续页。须对照表头核对合并范围、期间、币种、单位及列序】\n" + retained
+    return retained + compact_risk_evidence(text, max_chars=max_chars - len(retained))
+
+
 def screen_full(
     *,
     company_name: str,
@@ -957,7 +1052,9 @@ def screen_full(
 ) -> dict:
     screening_date = date.today().isoformat()
     output_dir.mkdir(parents=True, exist_ok=True)
-    stem = re.sub(r'[\\/:*?"<>|]', "_", f"{stock_code}_{company_name}_致命风险排雷报告_{screening_date.replace('-', '')}")[:110]
+    # A single research can cover multiple periods for the same issuer. Keep
+    # the period before the variable-length name, including for English retries.
+    stem = re.sub(r'[\\/:*?"<>|]', "_", f"{stock_code}_{report_year}年{report_type}_{company_name[:55]}_致命风险排雷报告_{screening_date.replace('-', '')}")
     json_path = output_dir / f"{stem}.json"
     md_path = output_dir / f"{stem}.md"
     docx_path = output_dir / f"{stem}.docx"
@@ -994,10 +1091,10 @@ def screen_full(
             "OR条件任一成立即可触发；判未触发必须排除全部子条件。不能因OR其中一支为假而整体通过。"
             "已核验必须有适用期间、口径和直接原文。AND反证用proof_type=and_condition_disproved，并写disproven_condition；全部核验用all_conditions_verified，OR全部排除用or_all_conditions_disproved。"
             "Q1资产负债率、Q4商誉/净资产、Q5应收/收入的AND反证须给disproof对象：numerator,denominator,ratio_pct,threshold_pct,period,unit,numerator_quote,denominator_quote；阈值分别80/50/40。分子分母原文可跨页分开引用。"
-            "例如Q1本期资产负债率40%已足以否定>80%，不必再要求连续两年趋势；Q5应收/收入14%已否定>40%，不必再要求一年以上账龄。其他未取得数据只写限制，不将该已反证AND降为不足。"
+            f"{_RATIO_GUIDANCE}"
             "无法完成全部触发条件或必要条件反证时才标证据不足，说明需补哪份来源。"
             "未查到、未提取、未见硬阈值命中绝不等同已核验未触发；不能把搜索入口当直接来源。"
-            "Q3 在累计净利润≤0时用 通过（不适用）。C8 上市已满2-3年写通过。"
+            "C8 上市已满2-3年写通过。"
             "C8通过引文必须实际记载IPO/上市日期或已上市年限，报告标题、证券代码、持续披露报告均不能证明上市年限，不得靠常识填入。"
             "各节finding、limitations和结论卡必须与最终evidence_state一致；C8无直接上市证据时不得在说明中改称长期上市、已通过或已排除风险。"
             "来源published_at表示所引用文件的实际公开披露日，不是董事会批准日、报告期末或screening_date；未知写未核实。"
@@ -1018,7 +1115,7 @@ S1 URL：{source["url"]}
 {metric_lines}
 
 候选原文：
-{compact_risk_evidence(evidence_text, max_chars=32000)}
+{risk_prompt_evidence(evidence_text)}
 
 框架：
 {_framework_text()}
@@ -1029,6 +1126,7 @@ checks[{{id,name,outcome,evidence_state,threshold,finding,basis,source_ids,evide
 observations[{{title,detail,monitor}}], recommendations, formulas[{{name,formula}}], sources, limitations。
 financial_tables[{{title,columns,rows}}]，列数2-6。
 screening_date 用 {screening_date}。
+提交前复查Q1和Q5：若原文足以反证，检查disproof八个字段均已填写（含两段原始引文及期间、单位），不得因余下条件缺资料否定已成立的反证。不得倒算或填入示例数字。
 """
         generation_diagnostics = []
         try:

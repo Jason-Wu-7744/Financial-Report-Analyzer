@@ -4,6 +4,7 @@ import html
 import json
 import re
 import time
+import unicodedata
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
@@ -14,7 +15,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from cninfo import CninfoAnnouncement, _safe_filename
+from cninfo import CninfoAnnouncement, _safe_filename, cache_json, cache_write_path
+from simplified_chinese import simplify_text
 
 
 HKEX_ROOT = "https://www1.hkexnews.hk"
@@ -22,25 +24,13 @@ HKEX_COMPANY_LIST = f"{HKEX_ROOT}/ncms/script/eds/activestock_sehk_c.json"
 HKEX_PREFIX = f"{HKEX_ROOT}/search/prefix.do"
 HKEX_TITLE_SEARCH = f"{HKEX_ROOT}/search/titleSearchServlet.do"
 
-_HK_NAME_TRANSLATION = str.maketrans(
-    {
-        "車": "车", "騰": "腾", "訊": "讯", "匯": "汇", "滙": "汇", "豐": "丰", "國": "国",
-        "團": "团", "華": "华", "聯": "联", "電": "电", "網": "网", "銀": "银",
-        "業": "业", "實": "实", "藥": "药", "醫": "医", "製": "制", "礦": "矿",
-        "產": "产", "發": "发", "達": "达", "龍": "龙", "長": "长", "東": "东",
-        "廣": "广", "萬": "万", "證": "证", "險": "险", "貿": "贸", "運": "运",
-        "務": "务", "創": "创", "際": "际", "環": "环", "資": "资", "訊": "讯",
-        "設": "设", "亞": "亚", "極": "极", "潤": "润", "啤": "啤",
-    }
-)
-
 
 def _company_name_key(value: object) -> str:
     """Normalise simplified/traditional names and remove HK share-class suffixes."""
     text = str(value or "").upper().translate(str.maketrans({"－": "-", "Ｗ": "W", "Ｒ": "R", "Ｓ": "S", "Ｂ": "B"}))
     text = re.sub(r"-(?:WR|SW|W|S|B)$", "", text)
     text = re.sub(r"[\s*()（）·‧\-]", "", text).lower()
-    return text.translate(_HK_NAME_TRANSLATION)
+    return simplify_text(text)
 
 
 def normalise_hk_code(value: object) -> str:
@@ -73,14 +63,7 @@ def _plain(value: object) -> str:
 
 def _search_window(report_year: int, report_type: str) -> tuple[str, str]:
     """Use a broad publication window because HK issuers have non-calendar fiscal years."""
-    if report_type == "年度报告":
-        start, end = date(report_year - 1, 1, 1), date(report_year + 1, 12, 31)
-    elif report_type == "半年度报告":
-        start, end = date(report_year - 1, 1, 1), date(report_year + 1, 12, 31)
-    elif report_type == "一季度报告":
-        start, end = date(report_year - 1, 1, 1), date(report_year + 1, 12, 31)
-    else:
-        start, end = date(report_year - 1, 1, 1), date(report_year + 1, 12, 31)
+    start, end = date(report_year - 1, 1, 1), date(report_year + 1, 12, 31)
     end = min(end, date.today())
     if end < start:
         end = start
@@ -99,17 +82,44 @@ def _iter_records(value: object) -> Iterable[dict]:
                 yield from _iter_records(child)
 
 
+_YEAR_DIGITS = str.maketrans("零〇○一二三四五六七八九", "000123456789")
+_YEAR = r"(?<!\d)20\d{2}(?:[/\-–—](?:20)?\d{2})?(?!\d)"
+_REPORT_HEADING = (
+    r"(?:年(?:度)?(?:年[報报]|半年度[報报]告)|年度[報报]告|年[報报]|"
+    r"半年度[報报]告|中期(?:業績|业绩)?[報报]告|第?[一三]季度[報报]告|"
+    r"(?:annual|interim|(?:first|third|1st|3rd)quarterly)report)"
+)
+
+
+def report_title_year(text: str, *, cover: bool = False) -> int | None:
+    """Use the fiscal end year, never the filing date or a comparative table."""
+    compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).lower()
+    compact = re.sub(r"二[零〇○][零〇○一二三四五六七八九]{2}(?:[/\-–—](?:二[零〇○])?[零〇○一二三四五六七八九]{2})?",
+                     lambda match: match[0].translate(_YEAR_DIGITS), compact)
+    # On a PDF only accept a year adjacent to the report title. A separate
+    # issuance date (e.g. 2026年4月) often appears below the 2025 heading.
+    match = re.search(
+        rf"({_YEAR})(?:年|財務|财务)?{_REPORT_HEADING}|{_REPORT_HEADING}({_YEAR})(?!年?\d{{1,2}}月)",
+        compact,
+    )
+    if not match and not cover:
+        match = re.search(f"({_YEAR})", compact)
+    if not match:
+        return None
+    label = next(part for part in match.groups() if part)
+    start = int(label[:4])
+    if len(label) > 4 and int(label[-2:]) == (start + 1) % 100:
+        return start + 1
+    return start
+
+
 def _year_matches(title: str, report_year: int) -> bool:
-    years = {int(item) for item in re.findall(r"20\d{2}", title)}
-    # HK issuers commonly label a non-calendar financial year as "2024/25".
-    # Treat the abbreviated trailing year as 2025 instead of rejecting it as 2024.
-    for first, trailing in re.findall(r"(20\d{2})\s*[/／-]\s*(\d{2})(?!\d)", title):
-        century = int(first) // 100 * 100
-        expanded = century + int(trailing)
-        if expanded < int(first):
-            expanded += 100
-        years.add(expanded)
-    return not years or report_year in years
+    year = report_title_year(title)
+    return year is None or year == report_year
+
+
+class _UnverifiedPeriod(ValueError):
+    """An undated HKEX listing requires independent period evidence in the PDF."""
 
 
 def _is_wanted_report(
@@ -126,6 +136,8 @@ def _is_wanted_report(
         "通函", "circular", "委任表格", "proxyform",
     )
     if not compact or any(word in compact for word in blocked) or not _year_matches(title, report_year):
+        return False
+    if report_type == "年度报告" and re.search(r"半年度?[報报]|semi-?annualreport", compact):
         return False
     wanted = {
         "年度报告": ("年報", "年度報告", "年度报告", "annualreport"),
@@ -203,7 +215,7 @@ class HkexClient:
             payload = json.loads(cache_path.read_text(encoding="utf-8"))
         else:
             payload = self._get(HKEX_COMPANY_LIST).json()
-            cache_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            cache_json(cache_path, payload)
         if isinstance(payload, list):
             return [item for item in payload if isinstance(item, dict)]
         for key in ("stockInfo", "data", "result"):
@@ -356,10 +368,22 @@ class HkexClient:
                 )
             )
         unique = {item.download_url: item for item in results}
-        return sorted(unique.values(), key=lambda item: (item.announcement_date, item.announcement_id), reverse=True)
+        ordered = sorted(unique.values(), key=lambda item: (item.announcement_date, item.announcement_id), reverse=True)
+        dated = [item for item in ordered if report_title_year(item.title) is not None]
+        if dated:
+            return dated
+        # E.g. Hong Kong and China Gas files simply as "年報". The search
+        # window spans several years, so a date sort alone is unsafe.
+        for item in ordered:
+            try:
+                self.download_announcement(item)
+            except _UnverifiedPeriod:
+                continue
+            return [item]
+        return []
 
     @staticmethod
-    def _validate_formal_pdf(pdf_path: Path, report_type: str) -> None:
+    def _validate_formal_pdf(pdf_path: Path, report_type: str, expected_year: int | None = None) -> None:
         import pymupdf
 
         if not pdf_path.exists() or pdf_path.stat().st_size < 50_000:
@@ -370,6 +394,32 @@ class HkexClient:
         with pymupdf.open(pdf_path) as document:
             if document.page_count < 8:
                 raise ValueError(f"披露易 PDF 只有 {document.page_count} 页，不像正式定期报告。")
+            if expected_year is not None:
+                heading = "\n".join(document[i].get_text("text", sort=True)[:1200] for i in range(3))
+                if report_title_year(heading, cover=True) != expected_year:
+                    raise _UnverifiedPeriod(f"披露易 PDF 封面未确认 {expected_year} 年{report_type}。")
+
+    def _write_pdf(self, url: str, target: Path) -> None:
+        """Retry body interruptions after the HTTP adapter has returned headers."""
+        for attempt in range(3):
+            with self._get(url, stream=True) as response:
+                deadline = time.monotonic() + max(120.0, 4 * self.timeout)
+                try:
+                    # Truncate each time. A partial response is never a cache hit.
+                    with target.open("wb") as output:
+                        for chunk in response.iter_content(chunk_size=16384):
+                            if time.monotonic() > deadline:
+                                raise requests.Timeout("披露易 PDF 传输超时")
+                            output.write(chunk)
+                        length = response.headers.get("Content-Length", "")
+                        if (length.isdigit() and not response.headers.get("Content-Encoding")
+                                and output.tell() != int(length)):
+                            raise requests.exceptions.ChunkedEncodingError("披露易 PDF 传输不完整")
+                    return
+                except (requests.exceptions.ChunkedEncodingError, requests.ConnectionError, requests.Timeout):
+                    if attempt == 2:
+                        raise
+            time.sleep(2 ** attempt)
 
     def download_announcement(
         self,
@@ -383,24 +433,24 @@ class HkexClient:
             f"{announcement.report_type}_{announcement.announcement_id}.pdf"
         )
         metadata_path = pdf_path.with_suffix(".cninfo.json")
+        title_year = report_title_year(announcement.title)
+        if title_year is not None and title_year != announcement.report_year:
+            raise _UnverifiedPeriod("披露易公告标题与所选报告期年份不一致。")
+        expected = announcement.report_year if title_year is None else None
         if pdf_path.exists():
             try:
-                self._validate_formal_pdf(pdf_path, announcement.report_type)
+                self._validate_formal_pdf(pdf_path, announcement.report_type, expected)
                 if not metadata_path.exists():
-                    metadata_path.write_text(json.dumps(asdict(announcement), ensure_ascii=False, indent=2), encoding="utf-8")
+                    cache_json(metadata_path, asdict(announcement))
                 return pdf_path, True
+            except _UnverifiedPeriod:
+                raise
             except (OSError, ValueError):
-                pdf_path.unlink(missing_ok=True)
-        content = self._get(announcement.download_url).content
-        temporary = pdf_path.with_suffix(".part")
-        temporary.write_bytes(content)
-        try:
-            self._validate_formal_pdf(temporary, announcement.report_type)
-            temporary.replace(pdf_path)
-        except Exception:
-            temporary.unlink(missing_ok=True)
-            raise
-        metadata_path.write_text(json.dumps(asdict(announcement), ensure_ascii=False, indent=2), encoding="utf-8")
+                pass
+        with cache_write_path(pdf_path) as temporary:
+            self._write_pdf(announcement.download_url, temporary)
+            self._validate_formal_pdf(temporary, announcement.report_type, expected)
+        cache_json(metadata_path, asdict(announcement))
         return pdf_path, False
 
     def download_report(

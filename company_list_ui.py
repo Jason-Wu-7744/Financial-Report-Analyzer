@@ -8,6 +8,7 @@ import hashlib
 import streamlit as native_st
 
 from i18n import english, static_text
+from simplified_chinese import simplify_text
 from ui_i18n import st, company_display_name
 
 
@@ -41,6 +42,8 @@ def bilingual_company_name(name, code):
 
 def display_frame(frame, is_english):
     shown = frame.copy()
+    # Keep the exchange's original name in the worklist for PDF matching.
+    shown['证券名称'] = shown['证券名称'].map(lambda name: simplify_text(name) if isinstance(name, str) else name)
     if is_english:
         shown['证券名称'] = [bilingual_company_name(name, code) for name, code in zip(shown['证券名称'], shown['证券代码'])]
         shown['报告类型'] = shown['报告类型'].map(static_text)
@@ -63,7 +66,7 @@ def render_company_list(frame, research_id):
     edited = frame.copy()
     is_english = english()
     shown = display_frame(edited, is_english)
-    query = st.text_input('筛选表格（名称或代码）', key=f'company_filter_{research_id}').strip().casefold()
+    query = simplify_text(st.text_input('筛选表格（名称或代码）', key=f'company_filter_{research_id}')).strip().casefold()
     code_column = 'Ticker' if is_english else '证券代码'
     name_column = 'Company' if is_english else '证券名称'
     selection_column = 'Research' if is_english else '研究'
@@ -96,6 +99,7 @@ def render_company_list(frame, research_id):
     else:
         st.info('没有匹配的公司，请修改名称或代码。')
     st.caption(f'Page {page} / {pages} · {count} rows' if is_english else f'第 {page} / {pages} 页 · 共 {count} 行')
-    st.download_button('下载公司名单 CSV', display_frame(edited,is_english).to_csv(index=False).encode('utf-8-sig'),
+    shown[selection_column] = edited['研究']
+    st.download_button('下载公司名单 CSV', shown.to_csv(index=False).encode('utf-8-sig'),
                        file_name='company_list.csv', mime='text/csv', key=f'company_csv_{research_id}')
     return edited

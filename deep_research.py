@@ -296,17 +296,41 @@ def cash_bridge_excerpt(pages, max_chars=9000):
     return "\n\n".join(output)
 
 
+_CASH_LABEL = r"(?:经营|營業|營運|經營|投资|投資|筹资|籌資|融资|融資|三[类類项項]|期末|期初|年末|年初)"
+_BRIDGE_ITEM = re.compile(
+    rf"(?:(?:{_CASH_LABEL}(?:活[动動])?[、和及与與]){{0,2}}{_CASH_LABEL}"
+    r"(?:活[动動]|[产產]生|所得|所用|耗用|的|[净淨]){0,4}[现現]金"
+    r"(?:流量?|及[现現]金等[价價]物)?(?:[净淨][额額]|[余餘][额額])?"
+    r"|[现現]金(?:[桥橋]|勾稽|[净淨][额額]|期末|期初))"
+)
+_MISSING_CASH = r"(?:(?:未|[没沒]有|[无無]法)(?:取得|提供|提取|[获獲]取|[见見]|包含|披露)|缺少|缺失)"
+
+
+def _missing_bridge_item(clause):
+    # A missing profit-to-cash reconciliation, note or breakdown does not
+    # contradict the supplied cash-flow totals. Bind the absence predicate
+    # to a particular total rather than co-occurrence within a sentence.
+    for item in _BRIDGE_ITEM.finditer(clause):
+        before, after = clause[:item.start()], clause[item.end():]
+        if re.search(r"(?:上期|上年|去年|母公司|分部|受限)(?:同期|的)?$", before):
+            continue
+        if re.match(rf"(?:[数數][据據]|[数數]值|均|尚|仍|:|\|){{0,3}}{_MISSING_CASH}", after):
+            return True
+        if re.search(rf"{_MISSING_CASH}(?:本期|合并|完整|原文|的|:|\|){{0,4}}$", before):
+            if not re.match(r"(?:的)?(?:表附[注註]|明[细細]|[调調][节節]|附[注註]|拆分|[构構]成|[变變][动動]原因|可用性)", after):
+                return True
+    return False
+
+
 def cash_bridge_missing_claim_sections(sections, pages):
     """Flag a claimed absent cash bridge only when all raw rows were supplied."""
     available = set().union(*(set(matches) for _, _, matches in cash_bridge_rows(pages))) if pages else set()
     if not {"operating", "investing", "financing", "opening", "closing"}.issubset(available):
         return []
-    missing_claim = re.compile(r"未取得|未提供|未提取|未獲取|未获取|缺少|缺失|无法核验|無法核驗|无法取得|未见|未見|未包含|仅(?:含|有|提供|列示).*调节")
-    cash_subject = re.compile(r"(?:经营|營業|營運|經營|投资|投資|筹资|籌資|融资|融資).{0,12}(?:现金|現金)|(?:期末|期初).{0,12}(?:现金|現金)|三[类類].{0,10}(?:现金|現金)|(?:现金|現金).{0,8}(?:勾稽|桥|橋|净额|淨額|期末|期初)")
     affected = []
     for numeral, body in sections.items():
-        sentences = re.split(r"[。；\n]", unicodedata.normalize("NFKC", body))
-        if any(missing_claim.search(sentence) and cash_subject.search(sentence) for sentence in sentences):
+        clauses = re.split(r"[。,;\n]|——", unicodedata.normalize("NFKC", body))
+        if any(_missing_bridge_item(re.sub(r"[\s*_]", "", clause)) for clause in clauses):
             affected.append(numeral)
     return affected
 
@@ -394,10 +418,18 @@ def clarify_deep_review_labels(markdown):
         prefix = text[max(0, match.start() - 15):match.start()]
         if re.search(_review_label_pattern(r"不使用|不写|不声称|不得|不能|不可|不代表|并非|不是|避免|尚未|没有"), prefix):
             continue
+        if re.search(_review_label_pattern(r"未(?:声称|宣称|表示|宣告)\s*[“「『]*$"), prefix):
+            continue
         issues.append("深度报告核验标签上下文不明确，需复核：" + match.group())
     arithmetic = re.compile(_review_label_pattern(r"(?:程序|自动).{0,16}(?:加总|算术|现金桥)|(?:加总|算术|现金桥).{0,16}(?:程序校验|程序核对|程序核验|自动程序验证)"))
     for match in arithmetic.finditer(text):
         prefix = re.split(r"[|；;。！？\n]", text[max(0, match.start() - 30):match.start()])[-1]
+        # A heading followed by "the model listed ..." identifies who
+        # supplied the equation. It does not claim a successful program check.
+        if re.fullmatch(_review_label_pattern(
+                r"程序检查(?:范围|覆盖范围|边界)?\s*[:：]\s*\**\s*模型(?:已)?(?:列示|列出|提供|展示)(?:了)?现金桥"),
+                match.group()):
+            continue
         if re.search(_review_label_pattern(r"未|无|不包含|不代表|不声称|不等于|不得|不能|没有|尚未|后续|建议|待|需|应"), prefix + match.group()):
             continue
         # This observed wording explicitly describes model reading, not an

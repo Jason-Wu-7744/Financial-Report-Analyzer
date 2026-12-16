@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import streamlit as native
 from i18n import english, translate
+from simplified_chinese import simplify_text
 
 
 @lru_cache(maxsize=1)
@@ -42,7 +43,7 @@ def company_display_name(value, stock_code=''):
 def company_display_label(value, stock_code=''):
     """Stable issuer identity for cards, reports and chat; never calls an API."""
     name, code = str(value or '').strip(), str(stock_code or '').strip()
-    shown = company_display_name(name, code) if english() else name
+    shown = company_display_name(name, code) if english() else simplify_text(name)
     if not shown:
         return code or ('Unnamed company' if english() else '未命名公司')
     if not code:

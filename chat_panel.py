@@ -7,10 +7,12 @@ from html import escape
 import streamlit as st
 
 from chat_state import close_chat, save_chat, chat_scope
+from chat_search import search_caption
 from i18n import static_text
+from simplified_chinese import simplify_text
 
 
-def render_chat_drawer(state, *, model, is_english, summary, display_label, build_messages, stream_reply):
+def render_chat_drawer(state, *, model, is_english, summary, display_label, build_messages, stream_reply, web_available=False):
     name, code = str(summary.get('company_name') or ''), str(summary.get('stock_code') or '')
     company = display_label(name, code) if name or code else ('No company selected' if is_english else '未选择公司')
     kind = str(summary.get('report_type') or '')
@@ -34,6 +36,14 @@ def render_chat_drawer(state, *, model, is_english, summary, display_label, buil
                              help='Close chat' if is_english else '收起对话'):
                     close_chat(state)
                     st.rerun()
+            if web_available:
+                # Widget state disappears when the drawer closes. Keep this
+                # preference separately for the current login only.
+                state['llm_web_search'] = st.toggle(
+                    'Web search' if is_english else '联网搜索', key='_web_search_toggle',
+                    value=bool(state.get('llm_web_search')), disabled=bool(pending),
+                    help=('DeepSeek Flash decides when to search. Search is free. Model tokens are billed.'
+                          if is_english else '由 DeepSeek Flash 判断是否联网。搜索工具免费，模型按 Token 计费。'))
             if st.button('New conversation' if is_english else '新对话', key='llm_chat_new',
                          disabled=bool(pending), icon=':material/edit_square:'):
                 save_chat(state, [])
@@ -67,7 +77,9 @@ def render_chat_drawer(state, *, model, is_english, summary, display_label, buil
                     else:
                         # User text and checked English replies must never be
                         # translated again while merely repainting the drawer.
-                        st.markdown(content)
+                        st.markdown(simplify_text(content) if role == 'assistant' and not is_english else content)
+                        if item.get('web'):
+                            st.caption(search_caption(item['web'], is_english))
             if pending:
                 if not retrying:
                     with st.chat_message('user'):
@@ -92,7 +104,12 @@ def render_chat_drawer(state, *, model, is_english, summary, display_label, buil
             try:
                 prepared, source_note, company_display = build_messages(pending)
                 answer_parts = []
+                answer = ''
+                web = None
                 for event, piece in stream_reply(pending, prepared_messages=prepared):
+                    if event == 'web':
+                        web = piece
+                        continue
                     if event == 'thinking':
                         if not answer_parts:
                             response_area.caption('Reviewing the filing evidence…' if is_english else '正在分析财报证据…')
@@ -104,13 +121,18 @@ def render_chat_drawer(state, *, model, is_english, summary, display_label, buil
                         answer_parts = [piece]
                     else:
                         answer_parts.append(piece)
-                    response_area.markdown(''.join(answer_parts) + '▌')
-                answer = ''.join(answer_parts).strip()
+                    text = ''.join(answer_parts)
+                    # Reassemble the text first: a URL or a word may span tokens.
+                    answer = text if is_english else simplify_text(text)
+                    response_area.markdown(answer + '▌')
+                answer = answer.strip()
                 if not answer:
                     raise RuntimeError('Empty model response')
                 pair = [{'role': 'user', 'content': pending, 'time': datetime.now().strftime('%H:%M')},
                         {'role': 'assistant', 'content': answer, 'company': company_display,
                          'source_note': source_note, 'time': datetime.now().strftime('%H:%M')}]
+                if web:
+                    pair[1]['web'] = web
                 if retrying:
                     state['llm_chat_messages'][retry_index] = pair[1]
                 else:

@@ -16,10 +16,22 @@ from background_jobs import atomic_json, job_path, read_job
 ROOT = Path(__file__).resolve().parent
 
 
+def report_valid(item, phase):
+    if not item or item.get('retryable') or item.get('status') in {'失败', 'failed'}:
+        return False
+    if not item.get('path') or not Path(item['path']).is_file():
+        return False
+    if phase == 'deep':
+        return item.get('report_schema') == 'research-memo-v8.1' and item.get('generation_complete', True)
+    return (item.get('review_schema') == 'evidence-review-v8.1' and not item.get('docx_error')
+            and all(k not in item or (item[k] and Path(item[k]).is_file()) for k in ('docx_path', 'json_path')))
+
+
 def execute(request_path: Path) -> None:
     import research_store
     from cninfo import CninfoAnnouncement, download_announcements, download_reports_for_rows, load_cninfo_metadata
-    from engine import CompanyRow, comment_one_company, extract_pdf_pages, match_pdf
+    from engine import CompanyRow, KeyFinancialMetrics, comment_one_company, extract_pdf_pages, match_pdf, validate_report_source
+    from source_status import summary_eligible
     from deep_research import select_deep_evidence
     from screening_engine import screen_full, cninfo_search_url
     from i18n import configure, EnglishTranslator, localized_generation
@@ -69,18 +81,18 @@ def execute(request_path: Path) -> None:
         research_store.save_comments(ROOT, account, research_id, list(comment_map.values()))
         research_store.save_screenings(ROOT, account, research_id, list(risk_map.values()))
 
-    def valid(item, phase):
-        return bool(item and not item.get('retryable') and item.get('status') not in {'失败', 'failed'}
-                    and item.get('path') and Path(item['path']).is_file()
-                    and (item.get('report_schema') == 'research-memo-v8.1' if phase == 'deep'
-                         else item.get('review_schema') == 'evidence-review-v8.1'))
+    def translation_source(previous, phase):
+        if language == 'en' and previous and previous.get('translation_failed'):
+            canonical = previous.get('canonical_result')
+            if isinstance(canonical, dict) and key(canonical) == key(previous) and report_valid(canonical, phase):
+                return canonical
+        return None
 
     def generate_or_translate(previous, phase, generate):
         """Retry an English export from its validated source without another model report."""
-        if language == 'en' and isinstance(previous, dict) and previous.get('translation_failed'):
-            canonical = previous.get('canonical_result')
-            if isinstance(canonical, dict) and valid(canonical, phase):
-                return localized_generation(lambda: copy.deepcopy(canonical))()
+        canonical = translation_source(previous, phase)
+        if canonical:
+            return localized_generation(lambda: copy.deepcopy(canonical))()
         return generate()
 
     def timed(phase, ticker, function):
@@ -102,11 +114,19 @@ def execute(request_path: Path) -> None:
             year, report_type = int(item['report_year']), item['report_type']
             item_key = key(item)
             try:
-                row = CompanyRow(index + 2, ticker, item['company_name'], {})
+                if not summary_eligible(item):
+                    raise ValueError('Select a valid summary before generating reports')
+                metric_fields = ('currency', 'accounting_market', 'parent_profit_basis',
+                                 'revenue_billion', 'parent_profit_billion', 'adjusted_profit_billion',
+                                 'revenue_yoy_pct', 'parent_profit_yoy_pct', 'adjusted_profit_yoy_pct')
+                metrics = KeyFinancialMetrics(**{k: item[k] for k in metric_fields if item.get(k) is not None})
+                row = CompanyRow(index + 2, ticker, item['company_name'], metrics.prompt_metrics())
                 update(phase='source', ticker=ticker, completed=index)
+                needs_pdf = any(not report_valid(previous, phase) and not translation_source(previous, phase)
+                                for previous, phase in ((comment_map.get(item_key), 'deep'), (risk_map.get(item_key), 'risk')))
                 raw_pdf = str(item.get('matched_pdf_path') or '')
                 pdf = Path(raw_pdf) if raw_pdf else None
-                if not pdf or not pdf.is_file():
+                if needs_pdf and (not pdf or not pdf.is_file()):
                     ann_key = f'{ticker}|{report_type}|{year}|'
                     payload = request.get('announcements', {}).get(ann_key)
                     if payload:
@@ -116,9 +136,14 @@ def execute(request_path: Path) -> None:
                     else:
                         pdfs, _ = download_reports_for_rows([row], year, report_type, ROOT / '.cache' / 'cninfo')
                     pdf, _ = match_pdf(row, pdfs)
-                if not pdf:
-                    raise ValueError('Official report PDF could not be verified')
-                if not valid(comment_map.get(item_key), 'deep'):
+                if needs_pdf:
+                    if not pdf:
+                        raise ValueError('Official report PDF could not be verified')
+                    pages = extract_pdf_pages(pdf, ROOT / '.cache' / 'pdf_text')
+                    issues = validate_report_source(pages, row, report_type, year)
+                    if issues:
+                        raise ValueError('PDF verification failed: ' + '；'.join(issues))
+                if not report_valid(comment_map.get(item_key), 'deep'):
                     out = research_store.comments_dir(ROOT, account, research_id) / research_store.safe_comment_filename(ticker, row.company_name, year, report_type)
                     result = timed('deep', ticker, lambda: generate_or_translate(comment_map.get(item_key), 'deep', lambda: comment_fn(
                         row, pdf, out, report_type=report_type, report_year=year, cache_dir=ROOT / '.cache',
@@ -127,14 +152,13 @@ def execute(request_path: Path) -> None:
                         disclosure_date=str(item.get('disclosure_date') or ''))))
                     comment_map[item_key] = result
                     checkpoint()
-                    if not valid(result, 'deep'):
+                    if not report_valid(result, 'deep'):
                         failures.append(ticker + ': deep')
-                if not valid(risk_map.get(item_key), 'risk'):
+                if not report_valid(risk_map.get(item_key), 'risk'):
                     update(phase='evidence', ticker=ticker)
-                    pages = extract_pdf_pages(pdf, ROOT / '.cache' / 'pdf_text')
-                    selected = select_deep_evidence(pages, max_pages=36, max_chars=90000)
+                    selected = select_deep_evidence(pages, max_pages=36, max_chars=90000) if needs_pdf else []
                     evidence = '\n\n'.join(f'===== PDF第{p.page}页 =====\n{p.text}' for p in selected)
-                    metadata = load_cninfo_metadata(pdf)
+                    metadata = load_cninfo_metadata(pdf) if needs_pdf else {}
                     result = timed('risk', ticker, lambda: generate_or_translate(risk_map.get(item_key), 'risk', lambda: risk_fn(
                         company_name=row.company_name, stock_code=ticker, report_type=report_type, report_year=year,
                         metrics=row.metrics or {}, evidence_text=evidence,
@@ -142,9 +166,11 @@ def execute(request_path: Path) -> None:
                         output_dir=research_store.screenings_dir(ROOT, account, research_id),
                         api_key=api_key, model=model, base_url=base_url, test_mode=request.get('test_mode', False),
                         industry=str(item.get('business') or ''), disclosure_date=str(item.get('disclosure_date') or ''))))
+                    if not report_valid(result, 'risk'):
+                        result['retryable'] = True
                     risk_map[item_key] = result
                     checkpoint()
-                    if not valid(result, 'risk'):
+                    if not report_valid(result, 'risk'):
                         failures.append(ticker + ': risk')
                 update(completed=index + 1)
             except Exception as error:

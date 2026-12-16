@@ -14,8 +14,8 @@ from typing import Callable, Iterable
 
 import pymupdf4llm
 import pymupdf
-from cninfo import download_report_for_company, load_cninfo_metadata, search_reports_for_company
-from hkex import is_hk_stock_code, normalise_hk_code
+from cninfo import cache_json, download_report_for_company, load_cninfo_metadata, search_reports_for_company
+from hkex import is_hk_stock_code, normalise_hk_code, report_title_year
 from market_data import MarketFinancialMetrics, fetch_eastmoney_metrics
 from screening_engine import empty_fast_result, screen_fast
 from deep_research import select_deep_evidence, coverage_note, report_quality_issues, section_body_incomplete
@@ -423,8 +423,12 @@ def extract_pdf_pages(pdf_path: Path, cache_dir: Path) -> list[ExtractedPage]:
     # bilingual reports.  Reusing older sparse caches silently lost tables.
     cache_path = cache_dir / f"{file_sha256(pdf_path)}.v76.pages.json"
     if cache_path.exists():
-        payload = json.loads(cache_path.read_text(encoding="utf-8"))
-        return [ExtractedPage(**item) for item in payload]
+        try:
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(payload, list) and payload:
+                return [ExtractedPage(**item) for item in payload]
+        except (OSError, TypeError, ValueError):
+            pass  # Recover an interrupted legacy cache write from the filing.
 
     pages: list[ExtractedPage] = []
     with pymupdf.open(str(pdf_path)) as document:
@@ -474,10 +478,7 @@ def extract_pdf_pages(pdf_path: Path, cache_dir: Path) -> list[ExtractedPage]:
     pages.sort(key=lambda item: item.page)
     if sum(len(item.text) for item in pages) < 500:
         raise ValueError("PDF 提取文字过少；文件可能没有可用文本层。")
-    cache_path.write_text(
-        json.dumps([asdict(page) for page in pages], ensure_ascii=False),
-        encoding="utf-8",
-    )
+    cache_json(cache_path, [asdict(page) for page in pages])
     return pages
 
 
@@ -1867,9 +1868,10 @@ def validate_report_source(
     pages: list[ExtractedPage],
     row: CompanyRow,
     report_type: str = "半年度报告",
+    report_year: int | None = None,
 ) -> list[str]:
     aliases = {
-        "年度报告": ("年度报告", "年度報告", "年報", "ANNUALREPORT"),
+        "年度报告": ("年度报告", "年度報告", "年報", "年报", "ANNUALREPORT"),
         "半年度报告": ("半年度报告", "半年度報告", "中期报告", "中期報告", "INTERIMREPORT"),
         "一季度报告": ("一季度报告", "第一季度报告", "第一季度報告", "FIRSTQUARTERLYREPORT"),
         "三季度报告": ("三季度报告", "第三季度报告", "第三季度報告", "THIRDQUARTERLYREPORT"),
@@ -1881,9 +1883,13 @@ def validate_report_source(
     compact_upper = compact.upper()
     if f"{report_type}摘要" in compact[:4000] and f"{report_type}全文" not in compact[:4000]:
         raise ValueError(f"匹配文件疑似{report_type}摘要，不是{report_type}全文。")
-    if report_type == "年度报告" and "半年度报告" in compact[:4000]:
+    if report_type == "年度报告" and re.search(r"半年度?[報报]|SEMI-?ANNUALREPORT", compact_upper[:4000]):
         raise ValueError("当前选择年度报告，但匹配文件疑似半年度报告。")
     issues: list[str] = []
+    if report_year:
+        year = report_title_year(opening[:3000], cover=True)
+        if year is not None and year != report_year:
+            issues.append(f"PDF 标题年份为 {year}，与所选报告期年份 {report_year} 不一致")
     title_aliases = aliases[report_type]
     # HSBC's formal interim report uses this title, distinct from an announcement.
     # HK download selection still requires HKEX's formal financial-report category.
@@ -1891,16 +1897,20 @@ def validate_report_source(
         title_aliases += ("中期業績報告", "中期业绩报告")
     if not any(alias in compact or alias in compact_upper for alias in title_aliases):
         issues.append(f"PDF 首页未识别到“{report_type}”标题，请核验来源文件")
-    company_key = clean_name(row.company_name)
-    source_name_text = clean_name(compact[:8000])
-    cover_code_matches = False
+    company_key = re.sub(r"\s+", "", clean_name(row.company_name)).casefold()
+    source_name_text = compact[:8000].casefold()
+    cover = re.sub(r"\s+", "", pages[0].text if pages else "")
     if is_hk_stock_code(row.stock_code):
         from hkex import _company_name_key
         company_key = _company_name_key(company_key)
         source_name_text = _company_name_key(source_name_text)
-        cover = re.sub(r"\s+", "", pages[0].text if pages else "")
         digits = normalise_hk_code(row.stock_code).split('.')[0]
         cover_code_matches = bool(re.search(r"(?:股份代[號号]|股份代[碼码]|股票代[碼码])[:：]?0*" + re.escape(digits.lstrip('0')) + r"(?!\d)", cover))
+    else:
+        codes = re.findall(r"(?:公司|证券|股票)代码[:：]?(\d{6})(?!\d)", cover)
+        cover_code_matches = bool(row.stock_code and row.stock_code in codes)
+        if codes and row.stock_code and not cover_code_matches:
+            issues.append("PDF 首页证券代码与所选公司不一致")
     if company_key and company_key not in source_name_text and not cover_code_matches:
         issues.append("PDF 首页未识别到对应公司简称，请核验文件匹配")
     return issues
@@ -2439,7 +2449,7 @@ def build_prompt(
 【业绩实质 substance_analysis —— 严格遵循 M 列方法论】
 5. 最高原则：财务数据用于内部判断，默认不写入。读完摘录后用自己的话重构，不按原文顺序摘句，不引用来源，不做元评价，整条不换行。
 6. 强制两遍法：先写零财务数据的定性初稿；再逐条问“不写这个数字观点是否不准”，仅不准时才补回，且须满足：增速|≥50%|、归母与扣非背离两侧增速、产量/销量/产能/毛利率、或一次性金额必须量化。
-7. 前层 2–4 句，只保留最关键 1–2 个经营事实。总收入/归母/扣非增速默认不写；产品线增速定性表述，仅|≥50%|保留数字。禁止开篇复述三大指标同比，禁止分产品收入/毛利率/费用率清单。
+7. 前层 2–4 句，只保留最关键 1–2 个经营事实。总收入/归母/扣非增速默认不写；产品线增速定性表述，仅|≥50%|保留数字。全段百分数最多两个，金额最多一个。禁止开篇复述三大指标同比，禁止分产品收入/毛利率/费用率清单。
 8. 删除无事实套话；前层禁止“未披露”。原文未解释的现象（如利润远快于收入），前层只陈述，后层写“驱动因素无法判断”，禁止“可能/或来自/推测”。
 9. 末句紧接“业绩实质：”，一句话含驱动定性 + 持续性 + 约束。整条目标约 180 字、硬上限 220 字，句号合计 3–5 个。
 
@@ -3157,7 +3167,9 @@ def run_batch(
                         pass
                 try:
                     pages = extract_pdf_pages(pdf, cache_dir / "pdf_text")
-                    source_issues = validate_report_source(pages, row, report_type)
+                    source_issues = validate_report_source(pages, row, report_type, report_year)
+                    if source_issues:
+                        raise ValueError("来源未通过核验，已停止生成：" + "；".join(source_issues))
                     financials = resolve_financial_metrics(
                         pdf,
                         pages,
@@ -3329,6 +3341,7 @@ def build_quick_prompt(
 - 目标约 {SUBSTANCE_TARGET_CHARS} 字，硬上限 {CARD_SUBSTANCE_MAX_CHARS} 字；句号合计 3–5 个。
 - 财务数据只供内部判断。禁止开篇复述营业收入/归母/扣非，禁止用“营业收入与净利润大幅增长”起句。
 - 先写业务线因果（如储能电芯扭亏、SIP导入），能用定性说清的不写数字。
+- 全段百分数最多两个，金额最多一个。数字超限时，保留最能说明驱动因素的数据，其他改用定性表述。
 - 仅当不写数字会导致观点不准确时才引用，且须满足：增速绝对值≥50%；或归母与扣非背离两侧增速；或产量/销量/产能/市占率等经营数据。毛利率变动可用定性。
 - 一次性项目只写是否一次性、是否主导利润，禁止堆砌“1.35亿元、占利润51.56%”。
 - 末句紧接“业绩实质：”，一句话含驱动定性（行业周期/内生经营改善/降本增效/非经常性/转型阵痛/驱动因素无法判断）+ 持续性（持续性/周期性/一次性/阶段性）+ 约束（取决于什么/天花板/拐点）。
@@ -3494,6 +3507,8 @@ def summarize_one_fast(
         "selected": False,
         "matched_pdf": pdf.name if pdf else "",
         "matched_pdf_path": str(pdf) if pdf else "",
+        "test_mode": bool(test_mode),
+        "model_skipped": bool(test_mode or not api_key.strip() or not pdf),
         "input_tokens": 0,
         "output_tokens": 0,
         "cost_cny": 0.0,
@@ -3509,14 +3524,23 @@ def summarize_one_fast(
         payload.update(status="失败", retryable=True, source_unavailable=True)
         return payload
     try:
-        market_metrics = None if is_hk_stock_code(row.stock_code) else load_market_metrics(row.stock_code, report_year, report_type, cache_dir)
         pages = extract_pdf_pages(pdf, cache_dir / "pdf_text")
-        source_issues = validate_report_source(pages, row, report_type)
+        try:
+            source_issues = validate_report_source(pages, row, report_type, report_year)
+        except ValueError as error:
+            source_issues = [str(error)]
+        if source_issues:
+            reason = "；".join(source_issues)
+            payload.update(status="失败", retryable=True, source_unavailable=True, source_mismatch=True,
+                           model_skipped=True, headline="财报来源未通过核验", message=reason,
+                           summary=reason, screening_note="来源未通过核验，未执行排雷")
+            return payload
         if is_hk_stock_code(row.stock_code):
             financials = resolve_financial_metrics(pdf, pages, row, report_type=report_type,
                 report_year=report_year, api_key=api_key, model=model, base_url=base_url,
                 test_mode=test_mode, cache_dir=cache_dir)
         else:
+            market_metrics = load_market_metrics(row.stock_code, report_year, report_type, cache_dir)
             pdf_metrics = extract_key_financial_metrics(pdf, pages)
             financials = reconcile_metrics_with_market(pdf_metrics, market_metrics)
         row.metrics = financials.prompt_metrics()
@@ -3537,8 +3561,8 @@ def summarize_one_fast(
             payload["input_tokens"] = input_tokens
             payload["output_tokens"] = output_tokens
             payload["cost_cny"] = cost
-            status = "通过" if not source_issues and not generation_warnings else "需复核"
-            message_parts = [*source_issues, *generation_warnings]
+            status = "需复核" if generation_warnings else "通过"
+            message_parts = generation_warnings
             message = "；".join(message_parts) if message_parts else "完成"
             if model_business:
                 business = model_business
@@ -3613,6 +3637,7 @@ from statement_scope import (
     statement_scope_context, financial_statement_scope_issues,
     displayed_cash_bridge_issues,
 )
+from profit_attribution import profit_attribution_issues, repair_profit_attribution
 
 
 def _load_analyzer_text(name: str) -> str:
@@ -3644,6 +3669,8 @@ def load_prior_period_evidence(
             cache_dir / "cninfo",
         )
         pages = extract_pdf_pages(prior_pdf, cache_dir / "pdf_text")
+        if validate_report_source(pages, row, report_type, report_year - 1):
+            return "", [], KeyFinancialMetrics()
         metrics = extract_key_financial_metrics(prior_pdf, pages)
         evidence = select_deep_evidence(pages, metrics.prompt_metrics(), max_pages=16, max_chars=35000)
         return prior_pdf.name, evidence, metrics
@@ -3718,6 +3745,8 @@ def build_deep_report_prompt(
 准确性重点：列账、固定汇率、剔除重大项目各用自身同口径可比数；期末对年初不能直接与收入同期同比推断回款好坏。没有人工审阅记录，不得宣称已经人工阅读或人工交叉核验。已过去的季报/年报是应补核的后续实际披露，不能写未来将公布，跟踪日期以以下分析日期为准。
 深度风险只标“已观察到的风险事实/未来风险尚待验证/证据不足”，不使用独立十九项硬风险的“已核验触发/未触发”。第六章写模型读取与原文定位、待人工复核；程序检查仅描述实际执行的页码/算术项目，不用“已核对原文”暗示人工核查。
 本流程会检查章节/表格、引用页及部分明确列示的现金桥加减等式；不核验未列公式，不替代原文语义/单位/分类核对。生成时尚无该次检查结果，现金桥须标“模型计算，待人工复核”，不得预先声称程序核验通过。
+列示利润归属等式时，逐项从同一期合并利润表读取合并净利润、归母净利润和少数股东损益原值，用同一单位加总，保留负号及PDF页码。不得倒算补数。如有舍入尾差，明确说明差额。
+若合并利润表同时列出营业总收入和营业收入且金额不同，请分别列明两者及各自同比口径，说明有原文支持的差额构成。不可混用快筛的总收入口径和分部的营业收入口径。
 合并、母公司单体、归母、普通股股东、非GAAP利润分别列示；禁止把母公司利润表续页中的净利润用于合并经营现金流比较。同页底部新报表标题不改变标题上方数字的口径。
 百万原币换算为亿原币须除以100（不是1000）；保留原币，列出至少一个原数和换算式。现金桥源表有尾差时保留原数，说明实际差额及可能的列示舍入，不能改数凑平或称零差额。
 现金流项目依原表活动分类；投资活动收息/收股息不包含在经营现金流，不能再次从经营现金流剔除。发行人资本开支定义与购建长期资产现金支付分别标明。收入增长贡献不等于毛利率提升贡献，缺分部加权桥不指定主要贡献者；未提价格贡献不等于价格无贡献。
@@ -4002,6 +4031,7 @@ def generate_deep_report_markdown(
         except Exception:
             pass
     content = _assemble_deep_report(preamble, sections)
+    content = repair_profit_attribution(content, evidence_pages, prior_pages, complete)
     content, _label_issues = clarify_deep_review_labels(content)
     return (
         content,
@@ -4029,6 +4059,7 @@ def _comment_payload(
         "引用未包含在实际输入证据中", "未识别到可追溯页码/来源引用",
         "现金桥缺失结论与已提供原文矛盾",
         "属于母公司单体，不能作为合并", "现金桥显示算式不成立",
+        "利润归属等式未通过核验",
         "深度报告核验标签上下文不明确",
         "深度报告宣称未实际执行的程序算术检查",
         "章节正文不足或表格截断", "测试模式未调用模型", "未填写 API Key", "未匹配到 PDF",
@@ -4038,7 +4069,7 @@ def _comment_payload(
         "retryable": retryable,
         "generation_complete": not retryable,
         "report_schema": "research-memo-v8.1",
-        "publication_checks": "structure_references_statement_scope_and_explicit_cash_equations",
+        "publication_checks": "structure_references_statement_scope_explicit_cash_and_profit_equations",
         "stock_code": row.stock_code,
         "company_name": row.company_name,
         "report_type": report_type,
@@ -4083,7 +4114,7 @@ def comment_one_company(
         source_metadata["announcement_date"] = disclosure_date
     try:
         pages = extract_pdf_pages(pdf, cache_dir / "pdf_text")
-        source_issues = validate_report_source(pages, row, report_type)
+        source_issues = validate_report_source(pages, row, report_type, report_year)
         if source_issues:
             raise ValueError("来源未通过核验，已停止生成：" + "；".join(source_issues))
         financials = resolve_financial_metrics(
@@ -4141,6 +4172,7 @@ def comment_one_company(
             source_issues.extend(source_reference_issues(markdown, evidence_pages, prior_pages))
             source_issues.extend(financial_statement_scope_issues(markdown, pages))
             source_issues.extend(displayed_cash_bridge_issues(markdown))
+            source_issues.extend(profit_attribution_issues(markdown))
             _, review_label_issues = clarify_deep_review_labels(markdown)
             source_issues.extend(review_label_issues)
             _, generated_sections = split_deep_report(markdown)

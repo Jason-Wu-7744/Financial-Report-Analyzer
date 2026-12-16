@@ -4,8 +4,10 @@ import html
 import json
 import re
 import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -72,6 +74,22 @@ def _safe_filename(value: str) -> str:
     return re.sub(r"[\\/:*?\"<>|\s]+", "_", value).strip("_.")
 
 
+@contextmanager
+def cache_write_path(target: Path):
+    """Publish a complete cache entry, even when both language jobs race."""
+    temporary = target.with_name(f".{uuid.uuid4().hex}.part")
+    try:
+        yield temporary
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def cache_json(target: Path, payload: object) -> None:
+    with cache_write_path(target) as temporary:
+        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
 def _market_params(code: str) -> tuple[str, str]:
     if code.startswith(("4", "8", "9")):
         return "bj", "bj"
@@ -101,7 +119,7 @@ def _search_window(report_year: int, report_type: str) -> str:
 
 def _announcement_date(milliseconds: object) -> str:
     try:
-        return datetime.fromtimestamp(int(milliseconds) / 1000).strftime("%Y-%m-%d")
+        return datetime.fromtimestamp(int(milliseconds) / 1000, timezone(timedelta(hours=8))).date().isoformat()
     except (TypeError, ValueError, OSError):
         return ""
 
@@ -190,7 +208,7 @@ class CninfoClient:
             payload = json.loads(cache_path.read_text(encoding="utf-8"))
         else:
             payload = self._get(STOCK_LIST_URL).json()
-            cache_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            cache_json(cache_path, payload)
         stock_list = payload.get("stockList") or []
         if not isinstance(stock_list, list):
             raise ValueError("巨潮证券代码表格式异常。")
@@ -201,7 +219,7 @@ class CninfoClient:
         canonical_code = code_match.group(1) if code_match else str(stock_code or "").strip()
         catalog = self.stock_catalog()
         matches = [item for item in catalog if str(item.get("code") or "") == canonical_code]
-        if not matches and company_name:
+        if not matches and company_name and not canonical_code:
             compact_name = re.sub(r"[\s*]", "", company_name)
             exact_matches = [
                 item for item in catalog
@@ -250,7 +268,11 @@ class CninfoClient:
             "isHLtitle": "true",
         }
         response = self._post(QUERY_URL, data=payload).json()
+        if not isinstance(response, dict) or "announcements" not in response:
+            raise ValueError("CNINFO returned an invalid filing response. Please retry.")
         raw_items = response.get("announcements") or []
+        if not isinstance(raw_items, list):
+            raise ValueError("CNINFO returned an invalid filing list. Please retry.")
         results: list[CninfoAnnouncement] = []
         for raw in raw_items:
             title = _plain_title(raw.get("announcementTitle"))
@@ -264,7 +286,7 @@ class CninfoClient:
                 report_year=report_year,
                 report_type=report_type,
             )
-            if item is not None:
+            if item is not None and item.sec_code == stock_code:
                 results.append(item)
         return sorted(results, key=_announcement_rank, reverse=True)
 
@@ -355,6 +377,21 @@ class CninfoClient:
     def search_semiannual_by_disclosure_date(self, disclosure_date: date) -> list[CninfoAnnouncement]:
         return self.search_reports_by_disclosure_date(disclosure_date, ["半年度报告"])
 
+    @staticmethod
+    def _is_readable_pdf(path: Path) -> bool:
+        import pymupdf
+
+        try:
+            if path.stat().st_size <= 10_000:
+                return False
+            with path.open("rb") as handle:
+                if handle.read(4) != b"%PDF":
+                    return False
+            with pymupdf.open(path) as document:
+                return document.page_count > 0 and not document.needs_pass
+        except (OSError, pymupdf.FileDataError):
+            return False
+
     def download_announcement(
         self,
         announcement: CninfoAnnouncement,
@@ -373,20 +410,15 @@ class CninfoClient:
         )
         pdf_path = target_dir / filename
         metadata_path = pdf_path.with_suffix(".cninfo.json")
-        has_pdf_header = False
-        if pdf_path.exists() and pdf_path.stat().st_size > 10_000:
-            with pdf_path.open("rb") as handle:
-                has_pdf_header = handle.read(4) == b"%PDF"
-        if has_pdf_header:
+        if self._is_readable_pdf(pdf_path):
             if not metadata_path.exists():
-                metadata_path.write_text(json.dumps(asdict(announcement), ensure_ascii=False, indent=2), encoding="utf-8")
+                cache_json(metadata_path, asdict(announcement))
             return pdf_path, True
-        response = self._get(announcement.download_url, stream=True)
-        content = response.content
-        if len(content) < 10_000 or not content.startswith(b"%PDF"):
-            raise ValueError("巨潮下载结果不是有效 PDF，可能触发了限流，请稍后重试。")
-        pdf_path.write_bytes(content)
-        metadata_path.write_text(json.dumps(asdict(announcement), ensure_ascii=False, indent=2), encoding="utf-8")
+        with cache_write_path(pdf_path) as temporary:
+            temporary.write_bytes(self._get(announcement.download_url, stream=True).content)
+            if not self._is_readable_pdf(temporary):
+                raise ValueError("巨潮下载结果不是有效 PDF，可能触发了限流，请稍后重试。")
+        cache_json(metadata_path, asdict(announcement))
         return pdf_path, False
 
     def download_report(
@@ -403,29 +435,8 @@ class CninfoClient:
                 f"巨潮未找到 {report_year}年{report_type}全文。{timing_hint}请核对这里填写的是报告所属年份，不是公告年份。"
             )
         selected = candidates[0]
-        target_dir = self.cache_dir / "reports" / str(report_year) / report_type
-        target_dir.mkdir(parents=True, exist_ok=True)
-        filename = _safe_filename(
-            f"{selected.sec_code or stock_code}_{selected.sec_name or company_name}_"
-            f"{report_year}年{report_type}_{selected.announcement_id}.pdf"
-        )
-        pdf_path = target_dir / filename
-        metadata_path = pdf_path.with_suffix(".cninfo.json")
-        has_pdf_header = False
-        if pdf_path.exists() and pdf_path.stat().st_size > 10_000:
-            with pdf_path.open("rb") as handle:
-                has_pdf_header = handle.read(4) == b"%PDF"
-        if has_pdf_header:
-            if not metadata_path.exists():
-                metadata_path.write_text(json.dumps(asdict(selected), ensure_ascii=False, indent=2), encoding="utf-8")
-            return pdf_path, selected, True
-        response = self._get(selected.download_url, stream=True)
-        content = response.content
-        if len(content) < 10_000 or not content.startswith(b"%PDF"):
-            raise ValueError("巨潮下载结果不是有效 PDF，可能触发了限流，请稍后重试。")
-        pdf_path.write_bytes(content)
-        metadata_path.write_text(json.dumps(asdict(selected), ensure_ascii=False, indent=2), encoding="utf-8")
-        return pdf_path, selected, False
+        pdf_path, cached = self.download_announcement(selected, report_year, report_type)
+        return pdf_path, selected, cached
 
 
 def parse_company_identifiers(

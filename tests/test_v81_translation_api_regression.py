@@ -1,10 +1,6 @@
 """Offline reproductions of the provider JSON contract and chat retry path."""
-import ast
-import hashlib
 import json
-import re
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -14,7 +10,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import i18n
 import ui_i18n
-from chat_state import chat_scope
 from chat_translation import ChatTranslationError
 
 
@@ -39,6 +34,55 @@ def json_constrained_provider(monkeypatch, respond):
     client = NS(chat=NS(completions=NS(create=create)))
     monkeypatch.setattr('openai.OpenAI', lambda **kwargs: client)
     return client, requests
+
+
+@pytest.mark.parametrize("source,meaning", [
+    ("[本期PDF第74—75页截断]", "74—75 (truncated)"),
+    ("[本期PDF第71頁截斷]", "71 (truncated)"),
+    ("[本期PDF第33页；第7—8页]", "33, 7—8"),
+    ("[本期PDF第45页，毛利率为模型计算]", "gross margin from model calculation"),
+    ("[本期PDF第8页，单位万元]", "unit: ten thousand"),
+    ("[本期PDF第8页，万元口径]", "in ten thousand"),
+])
+def test_citation_notes_keep_scope_and_qualifiers(source, meaning):
+    masked, tokens = i18n.protected_translation_input(source, financial_context=True)
+    result = i18n.restore_translation_tokens(masked, tokens)
+    assert meaning in result
+    assert not i18n.translation_validation_errors(source, result)
+    assert 'references changed' in i18n.translation_validation_errors(source, result.replace('Current', 'Prior'))
+
+
+def test_unseen_filing_notes_translate_separately_from_their_page_lists():
+    source = '[本期PDF第8页，门店备注；上期PDF第7页]'
+    masked, tokens = i18n.protected_translation_input(source, financial_context=True)
+    assert '门店备注' in masked and all(not i18n.HAN.search(s) for s in tokens.values())
+    target = i18n.restore_translation_tokens(masked.replace('门店备注','store note'), tokens)
+    assert not i18n.translation_validation_errors(source, target)
+    for broken in [target.replace('Prior', 'Current'), target[1:-1], target.replace('p. 8', 'p. 9')]:
+        assert 'references changed' in i18n.translation_validation_errors(source, broken)
+
+
+def test_an_incomplete_retry_cannot_hide_recoverable_marker_order(monkeypatch):
+    responses = [{'0': 'Revenue __KEEP_B__, prior __KEEP_A__'},
+                 {'0': 'Revenue __KEEP_A__'}, {'0': 'Revenue', '2': ', prior'}]
+    _, requests = json_constrained_provider(monkeypatch, lambda _, n: responses[n-1])
+    translator = i18n.EnglishTranslator('fake', 'fake-model', 'https://invalid.example')
+    translator.prefetch(['收入100，上期80'])
+    assert translator.cache['收入100，上期80'] == 'Revenue 100, prior 80'
+    assert len(requests) == 3
+
+
+def test_dense_final_batch_uses_the_same_bounded_fact_recovery(monkeypatch):
+    sources = [f'收入{100+i}，上期{80+i}' for i in range(22)]
+    good = 'Revenue __KEEP_A__, prior __KEEP_B__'
+    swapped = 'Revenue __KEEP_B__, prior __KEEP_A__'
+    responses = [{str(i): swapped if i < 6 else good for i in range(22)},
+                 {str(i): swapped for i in range(6)}] + [{'0': 'Revenue', '2': ', prior'}] * 6
+    _, requests = json_constrained_provider(monkeypatch, lambda _, n: responses[n-1])
+    translator = i18n.EnglishTranslator('fake', 'fake-model', 'https://invalid.example')
+    translator.prefetch(sources)
+    assert translator.fixed_fact_fallback_calls == 6 and len(requests) == 8
+    assert all(translator.cache[s] == f'Revenue {100+i}, prior {80+i}' for i, s in enumerate(sources))
 
 
 def test_single_text_translation_satisfies_real_json_mode_contract(monkeypatch):
@@ -110,27 +154,19 @@ class State(dict):
         self[key] = value
 
 
-def extracted_chat_stream(state, create, repair):
-    """Compile the real boundary only; no UI boot, keys or external calls."""
-    source = ast.parse((ROOT / 'app.py').read_text(encoding='utf-8'))
-    function = next(node for node in source.body if isinstance(node, ast.FunctionDef)
-                    and node.name == 'stream_general_llm')
-    namespace = {
-        'st': NS(session_state=state), 'hashlib': hashlib, 'chat_scope': chat_scope,
-        '_active_summary_from_message': lambda _: {'company_name': '圆通速递', 'stock_code': '600233'},
-        'company_display_name': lambda *_: 'YTO Express', 'company_display_label': lambda *_: 'YTO Express (600233)',
-        'english': lambda: True, 'api_key': 'fake-key', 'model': 'fake-model',
-        'base_url': 'https://api.deepseek.com', 'ensure_english_chat_reply': repair,
-        'translation_api_options': i18n.translation_api_options, 'time': time, 're': re,
-        'httpx_runtime': NS(Timeout=lambda *args, **kwargs: None),
-        'OpenAI': lambda **kwargs: NS(chat=NS(completions=NS(create=create))),
-        'build_llm_messages': lambda question: ([{'role': 'user', 'content': question}], '', 'YTO Express (600233)'),
-    }
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(ROOT / 'app.py'), 'exec'), namespace)
-    return namespace['stream_general_llm']
+def offline_chat_stream(monkeypatch, state, create, repair):
+    """Exercise the imported streaming function without a UI or a provider."""
+    import ui_chat
+    i18n.configure('en')
+    monkeypatch.setattr(ui_chat, 'st', NS(session_state=state))
+    monkeypatch.setattr(ui_chat, 'model_settings', lambda: ('fake-key', 'fake-model', 'https://api.deepseek.com'))
+    monkeypatch.setattr(ui_chat, 'OpenAI', lambda **kwargs: NS(chat=NS(completions=NS(create=create))))
+    monkeypatch.setattr(ui_chat, 'ensure_english_chat_reply', repair)
+    state['summaries'] = [dict(company_name='圆通速递', stock_code='600233', report_year=2026, report_type='三季度报告')]
+    return ui_chat.stream_general_llm
 
 
-def test_failed_language_repair_reuses_the_generated_answer_on_retry():
+def test_failed_language_repair_reuses_the_generated_answer_on_retry(monkeypatch):
     state = State(ui_language='en', user_account='qa', research_id='translation-test',
                   llm_active_company_key='600233|2026|三季度报告', ds_test_mode=False)
     raw = '圆通速递主营快递服务。Revenue grew 7.8%.'
@@ -143,7 +179,7 @@ def test_failed_language_repair_reuses_the_generated_answer_on_retry():
         if len(repair_inputs) == 1:
             raise ChatTranslationError('Temporary translation failure', source_text=value, cache_key='test-draft')
         return 'YTO Express principally provides express delivery services. Revenue grew 7.8%.'
-    stream = extracted_chat_stream(state, create, repair)
+    stream = offline_chat_stream(monkeypatch, state, create, repair)
     with pytest.raises(ChatTranslationError):
         list(stream('主营是什么'))
     assert len(qa_requests) == 1
@@ -157,7 +193,7 @@ def test_failed_language_repair_reuses_the_generated_answer_on_retry():
     assert state['llm_chat_answer_drafts'] == {}
 
 
-def test_english_stream_is_not_retranslated_or_repeated():
+def test_english_stream_is_not_retranslated_or_repeated(monkeypatch):
     state = State(ui_language='en', user_account='qa', research_id='english-test',
                   llm_active_company_key='600233|2026|三季度报告', ds_test_mode=False)
     chunks = ['Revenue grew ', '7.8%.']
@@ -167,7 +203,7 @@ def test_english_stream_is_not_retranslated_or_repeated():
         return iter([NS(choices=[NS(delta=NS(content=piece, reasoning_content=None))]) for piece in chunks])
     def unexpected_translation(*args, **kwargs):
         raise AssertionError('Already-English text must not be translated again')
-    stream = extracted_chat_stream(state, create, unexpected_translation)
+    stream = offline_chat_stream(monkeypatch, state, create, unexpected_translation)
     assert list(stream('Quote revenue growth.')) == [('content', piece) for piece in chunks]
     assert len(calls) == 1 and state['llm_chat_answer_drafts'] == {}
 
