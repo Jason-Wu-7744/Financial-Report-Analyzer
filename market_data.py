@@ -103,6 +103,10 @@ def _to_pct(value: object) -> float | None:
         return None
 
 
+def _growth_pct(primary: object, fallback: object) -> float | None:
+    return _to_pct(fallback if primary in (None, "") else primary)
+
+
 def _to_times(value: object, digits: int = 6) -> float | None:
     try:
         if value is None or value == "":
@@ -124,7 +128,14 @@ def _equity_multiplier_from_debt_ratio(debt_ratio_pct: object) -> float | None:
 
 def _metrics_from_cache(payload: dict) -> MarketFinancialMetrics:
     allowed = {item.name for item in fields(MarketFinancialMetrics)}
-    return MarketFinancialMetrics(**{key: value for key, value in payload.items() if key in allowed})
+    metrics = MarketFinancialMetrics(**{key: value for key, value in payload.items() if key in allowed})
+    # Older caches treated an explicit zero as a missing growth rate.
+    raw = metrics.raw or {}
+    if raw.get("TOTALOPERATEREVETZ") == 0 or raw.get("OPERATE_INCOME_YOY") == 0:
+        metrics.revenue_yoy_pct = 0.0
+    if raw.get("HOLDER_PROFIT_YOY") == 0:
+        metrics.parent_profit_yoy_pct = 0.0
+    return metrics
 
 
 def _request_json(url: str, params: dict, headers: dict, timeout: float, retries: int = 3) -> dict:
@@ -226,8 +237,8 @@ def fetch_eastmoney_metrics(
         metrics = MarketFinancialMetrics(
             revenue_billion=_to_billion(revenue_yuan),
             parent_profit_billion=_to_billion(parent_yuan),
-            revenue_yoy_pct=_to_pct(matched.get("OPERATE_INCOME_YOY") or matched.get("TOTAL_OPERATE_INCOME_YOY")),
-            parent_profit_yoy_pct=_to_pct(matched.get("HOLDER_PROFIT_YOY") or matched.get("PARENT_NETPROFIT_YOY")),
+            revenue_yoy_pct=_growth_pct(matched.get("OPERATE_INCOME_YOY"), matched.get("TOTAL_OPERATE_INCOME_YOY")),
+            parent_profit_yoy_pct=_growth_pct(matched.get("HOLDER_PROFIT_YOY"), matched.get("PARENT_NETPROFIT_YOY")),
             npm_pct=npm_pct,
             asset_turnover=asset_turnover,
             equity_multiplier=equity_multiplier,
@@ -289,7 +300,7 @@ def fetch_eastmoney_metrics(
         revenue_billion=_to_billion(revenue_yuan),
         parent_profit_billion=_to_billion(parent_yuan),
         adjusted_profit_billion=_to_billion(matched.get("KCFJCXSYJLR")),
-        revenue_yoy_pct=_to_pct(matched.get("TOTALOPERATEREVETZ") or matched.get("OI_YOYRATIO_PK")),
+        revenue_yoy_pct=_growth_pct(matched.get("TOTALOPERATEREVETZ"), matched.get("OI_YOYRATIO_PK")),
         parent_profit_yoy_pct=_to_pct(matched.get("PARENTNETPROFITTZ")),
         adjusted_profit_yoy_pct=_to_pct(matched.get("KCFJCXSYJLRTZ")),
         npm_pct=npm_pct,
