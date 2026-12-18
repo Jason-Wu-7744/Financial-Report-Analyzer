@@ -179,6 +179,31 @@ class SingleMarketInputTests(unittest.TestCase):
 
 
 class HkMarketDataTests(unittest.TestCase):
+    def test_hk_profit_fallback_preserves_break_even(self) -> None:
+        for profit, expected, margin in [(0, 0, 0), (None, 0.12, 12), ("", 0.12, 12), (-5_000_000, -0.05, -5)]:
+            with self.subTest(profit=profit):
+                row = {
+                    "REPORT_DATE": "2025-12-31",
+                    "OPERATE_INCOME": 100_000_000,
+                    "HOLDER_PROFIT": profit,
+                    "PARENT_NETPROFIT": 12_000_000,
+                }
+                with patch.object(market_data, "_request_json", return_value={"result": {"data": [row]}}):
+                    metrics = market_data.fetch_eastmoney_metrics("00700.HK", 2025, "年度报告")
+                self.assertEqual(metrics.parent_profit_billion, expected)
+                self.assertEqual(metrics.npm_pct, margin)
+
+    def test_cached_hk_zero_profit_repairs_only_derived_margins(self) -> None:
+        for revenue, reported, expected in [(100_000_000, None, 0), (0, None, None), (100_000_000, 3.5, 3.5)]:
+            with self.subTest(revenue=revenue, reported=reported):
+                metrics = market_data._metrics_from_cache({
+                    "raw": {"HOLDER_PROFIT": 0, "OPERATE_INCOME": revenue, "NET_PROFIT_RATIO": reported},
+                    "parent_profit_billion": 0.12,
+                    "npm_pct": 12,
+                })
+                self.assertEqual(metrics.parent_profit_billion, 0)
+                self.assertEqual(metrics.npm_pct, expected)
+
     def test_hk_f10_branch_maps_metrics(self) -> None:
         payload = {
             "result": {

@@ -126,11 +126,28 @@ def _equity_multiplier_from_debt_ratio(debt_ratio_pct: object) -> float | None:
     return round(1.0 / (1.0 - ratio / 100.0), 6)
 
 
+def _hk_income_values(row: dict) -> tuple[object, object, float | None]:
+    revenue = row.get("OPERATE_INCOME") or row.get("TOTAL_OPERATE_INCOME")
+    profit = row.get("HOLDER_PROFIT")
+    if profit in (None, ""):
+        profit = row.get("PARENT_NETPROFIT")
+    margin = _to_pct(row.get("NET_PROFIT_RATIO"))
+    if margin is None and revenue not in (None, "", 0) and profit not in (None, ""):
+        try:
+            margin = round(float(profit) / float(revenue) * 100.0, 4)
+        except (TypeError, ValueError, ZeroDivisionError):
+            margin = None
+    return revenue, profit, margin
+
+
 def _metrics_from_cache(payload: dict) -> MarketFinancialMetrics:
     allowed = {item.name for item in fields(MarketFinancialMetrics)}
     metrics = MarketFinancialMetrics(**{key: value for key, value in payload.items() if key in allowed})
-    # Older caches treated an explicit zero as a missing growth rate.
+    # Older caches treated explicit zeros as missing when selecting fallback fields.
     raw = metrics.raw or {}
+    if raw.get("HOLDER_PROFIT") == 0:
+        _, parent_yuan, metrics.npm_pct = _hk_income_values(raw)
+        metrics.parent_profit_billion = _to_billion(parent_yuan)
     if raw.get("TOTALOPERATEREVETZ") == 0 or raw.get("OPERATE_INCOME_YOY") == 0:
         metrics.revenue_yoy_pct = 0.0
     if raw.get("HOLDER_PROFIT_YOY") == 0:
@@ -215,16 +232,9 @@ def fetch_eastmoney_metrics(
             return MarketFinancialMetrics(
                 error=f"东方财富未找到 {secu} {report_type}（报告期 {target_date}）的港股财务指标。"
             )
-        revenue_yuan = matched.get("OPERATE_INCOME") or matched.get("TOTAL_OPERATE_INCOME")
-        parent_yuan = matched.get("HOLDER_PROFIT") or matched.get("PARENT_NETPROFIT")
+        revenue_yuan, parent_yuan, npm_pct = _hk_income_values(matched)
         assets_yuan = matched.get("TOTAL_ASSETS")
         equity_yuan = matched.get("TOTAL_PARENT_EQUITY") or matched.get("TOTAL_EQUITY")
-        npm_pct = _to_pct(matched.get("NET_PROFIT_RATIO"))
-        if npm_pct is None and revenue_yuan not in (None, "", 0) and parent_yuan not in (None, ""):
-            try:
-                npm_pct = round(float(parent_yuan) / float(revenue_yuan) * 100.0, 4)
-            except (TypeError, ValueError, ZeroDivisionError):
-                npm_pct = None
         asset_turnover = None
         equity_multiplier = None
         try:
