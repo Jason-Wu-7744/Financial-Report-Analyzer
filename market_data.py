@@ -126,11 +126,26 @@ def _equity_multiplier_from_debt_ratio(debt_ratio_pct: object) -> float | None:
     return round(1.0 / (1.0 - ratio / 100.0), 6)
 
 
+def _reported_value(row: dict, primary: str, alternate: str) -> object:
+    value = row.get(primary)
+    return row.get(alternate) if value in (None, "") else value
+
+
+def _asset_turnover(revenue: object, assets: object, reported: object = None) -> float | None:
+    turnover = _to_times(reported)
+    if turnover is not None:
+        return turnover
+    if revenue in (None, "") or assets in (None, "", 0):
+        return None
+    try:
+        return round(float(revenue) / float(assets), 6)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
 def _hk_income_values(row: dict) -> tuple[object, object, float | None]:
-    revenue = row.get("OPERATE_INCOME") or row.get("TOTAL_OPERATE_INCOME")
-    profit = row.get("HOLDER_PROFIT")
-    if profit in (None, ""):
-        profit = row.get("PARENT_NETPROFIT")
+    revenue = _reported_value(row, "OPERATE_INCOME", "TOTAL_OPERATE_INCOME")
+    profit = _reported_value(row, "HOLDER_PROFIT", "PARENT_NETPROFIT")
     margin = _to_pct(row.get("NET_PROFIT_RATIO"))
     if margin is None and revenue not in (None, "", 0) and profit not in (None, ""):
         try:
@@ -148,6 +163,14 @@ def _metrics_from_cache(payload: dict) -> MarketFinancialMetrics:
     if raw.get("HOLDER_PROFIT") == 0:
         _, parent_yuan, metrics.npm_pct = _hk_income_values(raw)
         metrics.parent_profit_billion = _to_billion(parent_yuan)
+    if _reported_value(raw, "OPERATE_INCOME", "TOTAL_OPERATE_INCOME") == 0:
+        metrics.revenue_billion = 0.0
+        metrics.npm_pct = _to_pct(raw.get("NET_PROFIT_RATIO"))
+        metrics.asset_turnover = _asset_turnover(0, raw.get("TOTAL_ASSETS"))
+    elif _reported_value(raw, "TOTALOPERATEREVE", "OPERATE_INCOME_PK") == 0:
+        metrics.revenue_billion = 0.0
+        metrics.npm_pct = _to_pct(raw.get("XSJLL"))
+        metrics.asset_turnover = _asset_turnover(0, raw.get("TOTAL_ASSETS_PK"), raw.get("TOAZZL"))
     if raw.get("TOTALOPERATEREVETZ") == 0 or raw.get("OPERATE_INCOME_YOY") == 0:
         metrics.revenue_yoy_pct = 0.0
     if raw.get("HOLDER_PROFIT_YOY") == 0:
@@ -235,11 +258,9 @@ def fetch_eastmoney_metrics(
         revenue_yuan, parent_yuan, npm_pct = _hk_income_values(matched)
         assets_yuan = matched.get("TOTAL_ASSETS")
         equity_yuan = matched.get("TOTAL_PARENT_EQUITY") or matched.get("TOTAL_EQUITY")
-        asset_turnover = None
+        asset_turnover = _asset_turnover(revenue_yuan, assets_yuan)
         equity_multiplier = None
         try:
-            if revenue_yuan not in (None, "", 0) and assets_yuan not in (None, "", 0):
-                asset_turnover = round(float(revenue_yuan) / float(assets_yuan), 6)
             if assets_yuan not in (None, "", 0) and equity_yuan not in (None, "", 0):
                 equity_multiplier = round(float(assets_yuan) / float(equity_yuan), 6)
         except (TypeError, ValueError, ZeroDivisionError):
@@ -287,7 +308,7 @@ def fetch_eastmoney_metrics(
             error=f"东方财富未找到 {secu} {report_type}（报告期 {target_date}）的主要财务指标。"
         )
 
-    revenue_yuan = matched.get("TOTALOPERATEREVE") or matched.get("OPERATE_INCOME_PK")
+    revenue_yuan = _reported_value(matched, "TOTALOPERATEREVE", "OPERATE_INCOME_PK")
     parent_yuan = matched.get("PARENTNETPROFIT")
     npm_pct = _to_pct(matched.get("XSJLL"))
     if npm_pct is None and revenue_yuan not in (None, "", 0) and parent_yuan not in (None, ""):
@@ -295,14 +316,7 @@ def fetch_eastmoney_metrics(
             npm_pct = round(float(parent_yuan) / float(revenue_yuan) * 100.0, 4)
         except (TypeError, ValueError, ZeroDivisionError):
             npm_pct = None
-    asset_turnover = _to_times(matched.get("TOAZZL"))
-    if asset_turnover is None:
-        assets_yuan = matched.get("TOTAL_ASSETS_PK")
-        try:
-            if revenue_yuan not in (None, "", 0) and assets_yuan not in (None, "", 0):
-                asset_turnover = round(float(revenue_yuan) / float(assets_yuan), 6)
-        except (TypeError, ValueError, ZeroDivisionError):
-            asset_turnover = None
+    asset_turnover = _asset_turnover(revenue_yuan, matched.get("TOTAL_ASSETS_PK"), matched.get("TOAZZL"))
     equity_multiplier = _to_times(matched.get("QYCS"))
     if equity_multiplier is None:
         equity_multiplier = _equity_multiplier_from_debt_ratio(matched.get("ZCFZL"))
@@ -326,6 +340,7 @@ def fetch_eastmoney_metrics(
             "REPORT_DATE": matched.get("REPORT_DATE"),
             "REPORT_DATE_NAME": matched.get("REPORT_DATE_NAME"),
             "TOTALOPERATEREVE": matched.get("TOTALOPERATEREVE"),
+            "OPERATE_INCOME_PK": matched.get("OPERATE_INCOME_PK"),
             "PARENTNETPROFIT": matched.get("PARENTNETPROFIT"),
             "KCFJCXSYJLR": matched.get("KCFJCXSYJLR"),
             "TOTALOPERATEREVETZ": matched.get("TOTALOPERATEREVETZ"),
