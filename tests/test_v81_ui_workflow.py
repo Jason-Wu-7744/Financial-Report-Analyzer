@@ -297,6 +297,38 @@ def test_cover_samples_switch_languages_without_modifying_originals(study, tmp_p
     assert (samples / "財報.md").read_text(encoding="utf-8") == raw["zh"]
 
 
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_published_sample_downloads_match_manifest(monkeypatch, language):
+    import hashlib
+    import json
+    from unittest.mock import MagicMock
+
+    import ui_navigation
+    from simplified_chinese import simplify_text
+
+    samples = ROOT / "samples"
+    manifest = json.loads((samples / "manifest.json").read_text(encoding="utf-8"))
+    entries = [entry for entry in manifest["samples"] if entry["language"] == language]
+    monkeypatch.setattr(ui_navigation, "english", lambda: language == "en")
+    monkeypatch.setattr(ui_navigation, "st", MagicMock())
+    for index, entry in enumerate(entries):
+        ui = MagicMock()
+        ui.selectbox.return_value = index
+        monkeypatch.setattr(ui_navigation, "native_st", ui)
+        ui_navigation.render_sample()
+        downloads = {call.kwargs["file_name"]: call.args[1] for call in ui.download_button.call_args_list}
+        path = samples / entry["path"]
+        digest = hashlib.sha256(downloads[path.name]).hexdigest()
+        assert digest == entry["provenance"]["artifact_sha256"], path.name
+
+        original = path.read_text(encoding="utf-8")
+        preview = simplify_text(original) if language == "zh" else original
+        ui.markdown.assert_any_call(preview)
+        preview_name = f"{path.stem}-simplified.md" if preview != original else path.name
+        assert downloads[preview_name] == preview.encode("utf-8")
+        assert ui.download_button.call_count == (2 if preview != original else 1)
+
+
 def test_changing_language_after_switching_market_keeps_other_language_files(study, tmp_path):
     item = dict(stock_code="600519", company_name="贵州茅台", report_type="半年度报告", report_year=2025,
                 status="通过", selected=True, business="Consumer products.", substance="Sales rose.")

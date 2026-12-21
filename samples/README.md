@@ -9,7 +9,11 @@
 
 ## Verify a report / 校验报告文件
 
-Each manifest entry includes the SHA-256 of the published Markdown file with LF line endings. 从仓库根目录运行以下命令可校验全部报告，Windows 检出的 CRLF 换行会先转换为 LF。
+Each manifest entry includes the SHA-256 of the published Markdown file with LF line endings. If the app offers two downloads, use the original file for verification. The `-simplified.md` copy matches the Chinese preview.
+
+如果页面提供两个下载选项，请选择“下载原版 MD（用于校验）”。文件名以 `-simplified.md` 结尾的简体版与预览一致。
+
+从仓库根目录运行以下命令可校验全部报告，Windows 检出的 CRLF 换行会先转换为 LF。
 
 ```python
 from pathlib import Path

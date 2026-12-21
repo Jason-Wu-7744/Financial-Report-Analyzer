@@ -70,14 +70,22 @@ def render_sample() -> None:
     if source_url:
         label = "Official filing" if english() else "财报原文"
         native_st.markdown(f"[{label}]({source_url})")
-    content = path.read_text(encoding="utf-8")
+    # The manifest covers the published Markdown with LF line endings, before conversion.
+    original = path.read_bytes().replace(b"\r\n", b"\n")
+    content = original.decode("utf-8")
     if not english():
         content = simplify_text(content)
     with st.expander("View research brief" if english() else "查看研究简报", expanded=True):
         native_st.markdown(content)
-    native_st.download_button("Download sample MD" if english() else "下载示例 MD", content.encode("utf-8"),
-                              file_name=path.name if english() else simplify_text(path.name),
-                              mime="text/markdown", key="sample_download")
+    download = content.encode("utf-8")
+    label = "Download sample MD" if english() else "下载示例 MD"
+    filename = path.name if english() else simplify_text(path.name)
+    if download != original and (entry.get("provenance") or {}).get("artifact_sha256"):
+        native_st.download_button("下载原版 MD（用于校验）", original, file_name=path.name,
+                                  mime="text/markdown", key="sample_original_download")
+        label = "下载简体版 MD"
+        filename = f"{simplify_text(path.stem)}-simplified.md"
+    native_st.download_button(label, download, file_name=filename, mime="text/markdown", key="sample_download")
 
 
 def render_login() -> None:
