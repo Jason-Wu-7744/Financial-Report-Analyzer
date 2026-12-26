@@ -8,6 +8,8 @@ from pathlib import Path
 
 import requests
 
+from background_jobs import atomic_json
+
 
 EASTMONEY_F10_URL = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
 
@@ -178,6 +180,21 @@ def _metrics_from_cache(payload: dict) -> MarketFinancialMetrics:
     return metrics
 
 
+def _read_cached_metrics(path: Path) -> MarketFinancialMetrics | None:
+    """Treat incomplete cache files as misses so the next successful fetch can repair them."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("raw")
+    if raw is not None and not isinstance(raw, dict):
+        return None
+    cached = _metrics_from_cache(payload)
+    return cached if cached.has_any() else None
+
+
 def _request_json(url: str, params: dict, headers: dict, timeout: float, retries: int = 3) -> dict:
     last_error = ""
     for attempt in range(retries):
@@ -219,14 +236,10 @@ def fetch_eastmoney_metrics(
 
     cache_path = None
     if cache_dir is not None:
-        cache_dir = Path(cache_dir)
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_path = cache_dir / f"{secu}_{target_date}.json"
-        if cache_path.exists():
-            payload = json.loads(cache_path.read_text(encoding="utf-8"))
-            cached = _metrics_from_cache(payload)
-            if cached.has_any():
-                return cached
+        cache_path = Path(cache_dir) / f"{secu}_{target_date}.json"
+        cached = _read_cached_metrics(cache_path)
+        if cached is not None:
+            return cached
 
     headers = {
         "User-Agent": "Mozilla/5.0 (compatible; FilingAnalysisAssistant/7.0)",
@@ -282,7 +295,7 @@ def fetch_eastmoney_metrics(
             raw=matched,
         )
         if cache_path is not None and metrics.has_any():
-            cache_path.write_text(json.dumps(asdict(metrics), ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_json(cache_path, asdict(metrics))
         return metrics
 
     f10_params = {
@@ -386,6 +399,6 @@ def fetch_eastmoney_metrics(
         except Exception:
             pass
     if cache_path is not None and metrics.has_any():
-        cache_path.write_text(json.dumps(asdict(metrics), ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_json(cache_path, asdict(metrics))
         time.sleep(0.05)
     return metrics
