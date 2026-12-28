@@ -179,6 +179,28 @@ class SingleMarketInputTests(unittest.TestCase):
 
 
 class HkMarketDataTests(unittest.TestCase):
+    def test_hk_equity_multiplier_uses_total_equity_only_if_parent_equity_is_missing(self) -> None:
+        for parent, expected in [(0, None), ("0", None), (None, 2), ("", 2), (125, 4), (-100, -5)]:
+            with self.subTest(parent=parent):
+                row = {
+                    "REPORT_DATE": "2025-06-30",
+                    "TOTAL_ASSETS": 500,
+                    "TOTAL_PARENT_EQUITY": parent,
+                    "TOTAL_EQUITY": 250,
+                }
+                with patch.object(market_data, "_request_json", return_value={"result": {"data": [row]}}):
+                    metrics = market_data.fetch_eastmoney_metrics("00700.HK", 2025, "半年度报告")
+                self.assertEqual(metrics.equity_multiplier, expected)
+
+    def test_cached_zero_parent_equity_clears_only_the_invalid_multiplier(self) -> None:
+        metrics = market_data._metrics_from_cache({
+            "raw": {"TOTAL_ASSETS": 500, "TOTAL_PARENT_EQUITY": 0, "TOTAL_EQUITY": 250},
+            "equity_multiplier": 2.0,
+            "asset_turnover": 0.2,
+        })
+        self.assertIsNone(metrics.equity_multiplier)
+        self.assertEqual(metrics.asset_turnover, 0.2)
+
     def test_hk_profit_fallback_preserves_break_even(self) -> None:
         for profit, expected, margin in [(0, 0, 0), (None, 0.12, 12), ("", 0.12, 12), (-5_000_000, -0.05, -5)]:
             with self.subTest(profit=profit):

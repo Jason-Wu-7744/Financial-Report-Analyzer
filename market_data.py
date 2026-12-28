@@ -177,6 +177,8 @@ def _metrics_from_cache(payload: dict) -> MarketFinancialMetrics:
         metrics.revenue_yoy_pct = 0.0
     if raw.get("HOLDER_PROFIT_YOY") == 0:
         metrics.parent_profit_yoy_pct = 0.0
+    if raw.get("TOTAL_PARENT_EQUITY") == 0:
+        metrics.equity_multiplier = None
     return metrics
 
 
@@ -270,7 +272,7 @@ def fetch_eastmoney_metrics(
             )
         revenue_yuan, parent_yuan, npm_pct = _hk_income_values(matched)
         assets_yuan = matched.get("TOTAL_ASSETS")
-        equity_yuan = matched.get("TOTAL_PARENT_EQUITY") or matched.get("TOTAL_EQUITY")
+        equity_yuan = _reported_value(matched, "TOTAL_PARENT_EQUITY", "TOTAL_EQUITY")
         asset_turnover = _asset_turnover(revenue_yuan, assets_yuan)
         equity_multiplier = None
         try:
