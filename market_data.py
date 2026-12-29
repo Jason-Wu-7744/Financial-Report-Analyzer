@@ -182,8 +182,8 @@ def _metrics_from_cache(payload: dict) -> MarketFinancialMetrics:
     return metrics
 
 
-def _read_cached_metrics(path: Path) -> MarketFinancialMetrics | None:
-    """Treat incomplete cache files as misses so the next successful fetch can repair them."""
+def _read_cached_metrics(path: Path, target_date: str) -> MarketFinancialMetrics | None:
+    """Treat incomplete or wrong-period cache files as misses so a successful fetch can repair them."""
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
@@ -193,6 +193,13 @@ def _read_cached_metrics(path: Path) -> MarketFinancialMetrics | None:
     raw = payload.get("raw")
     if raw is not None and not isinstance(raw, dict):
         return None
+    # Older caches may omit dates, but every supplied period must match the request.
+    raw = raw or {}
+    for date in (payload.get("report_date"), raw.get("REPORT_DATE"), raw.get("REPORTDATE")):
+        if date in (None, "", target_date):
+            continue
+        if not str(date).startswith((target_date + " ", target_date + "T")):
+            return None
     cached = _metrics_from_cache(payload)
     return cached if cached.has_any() else None
 
@@ -239,7 +246,7 @@ def fetch_eastmoney_metrics(
     cache_path = None
     if cache_dir is not None:
         cache_path = Path(cache_dir) / f"{secu}_{target_date}.json"
-        cached = _read_cached_metrics(cache_path)
+        cached = _read_cached_metrics(cache_path, target_date)
         if cached is not None:
             return cached
 
