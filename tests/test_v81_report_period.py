@@ -1,5 +1,6 @@
 """Regression coverage for cross-period source selection and report exports."""
 import json
+from datetime import date
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -111,6 +112,36 @@ def test_hk_undated_search_checks_pdf_and_caches_only_the_matching_period(tmp_pa
     assert chosen.download_url == calls[-1] and path.is_file() and cached
     assert list(tmp_path.rglob("*.pdf")) == [path] and not list(tmp_path.rglob("*.part"))
     assert not client.search_reports("00003.HK", "", 2026, "年度报告")
+
+
+SHANGHAI_MIDNIGHT_MS = 1735660800000  # 2025-01-01 00:00:00 +08:00
+
+
+@pytest.mark.parametrize(("revision_time", "expected_pdf"), [
+    (SHANGHAI_MIDNIGHT_MS - 1, "original.pdf"),
+    (SHANGHAI_MIDNIGHT_MS + 86_400_000 - 1, "revised.pdf"),
+    (SHANGHAI_MIDNIGHT_MS + 86_400_000, "original.pdf"),
+    (None, "original.pdf"),
+    ("invalid", "original.pdf"),
+    (10**30, "original.pdf"),
+])
+def test_cninfo_disclosure_date_filters_before_ranking_revisions(tmp_path, monkeypatch, revision_time, expected_pdf):
+    client = cninfo.CninfoClient(tmp_path)
+    original = {
+        "secCode": "600519", "announcementTitle": "2024年年度报告",
+        "adjunctType": "PDF", "adjunctUrl": "original.pdf",
+        "announcementTime": SHANGHAI_MIDNIGHT_MS,
+    }
+    revision = {
+        **original, "announcementTitle": "2024年年度报告（修订）",
+        "adjunctUrl": "revised.pdf", "announcementTime": revision_time,
+    }
+    response = SimpleNamespace(json=lambda: {"announcements": [original, revision]})
+    monkeypatch.setattr(client, "_post", lambda *a, **k: response)
+
+    reports = client.search_reports_by_disclosure_date(date(2025, 1, 1))
+
+    assert [(r.announcement_date, r.adjunct_url) for r in reports] == [("2025-01-01", expected_pdf)]
 
 
 def test_cninfo_exact_issuer_and_china_timezone(tmp_path, monkeypatch):

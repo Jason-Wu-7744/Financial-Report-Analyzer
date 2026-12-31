@@ -120,7 +120,7 @@ def _search_window(report_year: int, report_type: str) -> str:
 def _announcement_date(milliseconds: object) -> str:
     try:
         return datetime.fromtimestamp(int(milliseconds) / 1000, timezone(timedelta(hours=8))).date().isoformat()
-    except (TypeError, ValueError, OSError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return ""
 
 
@@ -325,7 +325,8 @@ class CninfoClient:
         wanted = {item for item in (report_types or REPORT_CATEGORIES) if item in REPORT_CATEGORIES}
         if not wanted:
             wanted = set(REPORT_CATEGORIES)
-        se_date = f"{disclosure_date:%Y-%m-%d}~{disclosure_date:%Y-%m-%d}"
+        target_date = disclosure_date.strftime("%Y-%m-%d")
+        se_date = f"{target_date}~{target_date}"
         best: dict[tuple[str, str, int], CninfoAnnouncement] = {}
         for column, plate in MARKET_COLUMNS:
             page_num = 1
@@ -363,6 +364,9 @@ class CninfoClient:
                         raw, report_year=report_year, report_type=report_type
                     )
                     if item is None or not _is_a_share_code(item.sec_code):
+                        continue
+                    # Only rank revisions disclosed on the requested day in China.
+                    if item.announcement_date != target_date:
                         continue
                     key = (item.sec_code, item.report_type, item.report_year)
                     current = best.get(key)
