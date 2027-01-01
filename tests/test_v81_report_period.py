@@ -144,6 +144,36 @@ def test_cninfo_disclosure_date_filters_before_ranking_revisions(tmp_path, monke
     assert [(r.announcement_date, r.adjunct_url) for r in reports] == [("2025-01-01", expected_pdf)]
 
 
+@pytest.mark.parametrize("announcement_id", [None, "   "])
+def test_cninfo_caches_revisions_separately_without_an_id(tmp_path, monkeypatch, announcement_id):
+    client = cninfo.CninfoClient(tmp_path)
+    original = {
+        "secCode": "600519", "secName": "贵州茅台", "announcementId": announcement_id,
+        "announcementTitle": "2024年年度报告", "adjunctType": "PDF", "adjunctUrl": "original.pdf",
+    }
+    revision = {**original, "announcementTitle": "2024年年度报告（修订）", "adjunctUrl": "revised.pdf"}
+    filings = [
+        client._parse_announcement(row, report_year=2024, report_type="年度报告")
+        for row in (original, revision)
+    ]
+    documents = {item.download_url: _pdf(item.adjunct_url) for item in filings}
+    calls = []
+
+    def fetch(url, *, stream):
+        assert stream
+        calls.append(url)
+        return SimpleNamespace(content=documents[url])
+
+    monkeypatch.setattr(client, "_get", fetch)
+    paths = [client.download_announcement(item)[0] for item in filings]
+    assert paths[0] != paths[1]
+    for item, path in zip(filings, paths):
+        assert path.read_bytes() == documents[item.download_url]
+        assert cninfo.load_cninfo_metadata(path)["source_url"] == item.download_url
+        assert client.download_announcement(item) == (path, True)
+    assert calls == [item.download_url for item in filings]
+
+
 def test_cninfo_exact_issuer_and_china_timezone(tmp_path, monkeypatch):
     client = cninfo.CninfoClient(tmp_path)
     monkeypatch.setattr(client, "stock_catalog", lambda: [{"code": "600519", "zwjc": "贵州茅台", "orgId": "1"}])
