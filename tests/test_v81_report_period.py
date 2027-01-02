@@ -114,6 +114,40 @@ def test_hk_undated_search_checks_pdf_and_caches_only_the_matching_period(tmp_pa
     assert not client.search_reports("00003.HK", "", 2026, "年度报告")
 
 
+def test_hk_filings_without_news_ids_do_not_share_pdfs_when_link_digits_match(tmp_path, monkeypatch):
+    client = hkex.HkexClient(tmp_path)
+    monkeypatch.setattr(client, "resolve_security", lambda *a: {
+        "canonical_code": "00700.HK", "canonical_name": "騰訊控股", "stock_id": "700",
+    })
+    rows = [
+        {"TITLE": "Annual Report 2025", "DATE_TIME": "01/04/2026", "FILE_LINK": f"/2026/0401/{name}.pdf"}
+        for name in ("original", "revised")
+    ]
+    monkeypatch.setattr(client, "raw_financial_documents", lambda *a: rows)
+    documents = {hkex.HKEX_ROOT + row["FILE_LINK"]: _pdf(row["FILE_LINK"]) for row in rows}
+    calls = []
+
+    def fetch(url, *, stream):
+        assert stream
+        calls.append(url)
+        return _response(documents[url])
+
+    monkeypatch.setattr(client, "_get", fetch)
+    filings = client.search_reports("00700.HK", "", 2025, "年度报告")
+    assert [item.download_url for item in filings] == list(documents)
+    for item in filings:
+        path, cached = client.download_announcement(item)
+        assert not cached
+        assert path.read_bytes() == documents[item.download_url]
+        assert cninfo.load_cninfo_metadata(path)["source_url"] == item.download_url
+    for item in filings:
+        path, cached = client.download_announcement(item)
+        assert cached and path.read_bytes() == documents[item.download_url]
+        metadata = json.loads(path.with_suffix(".cninfo.json").read_text(encoding="utf-8"))
+        assert metadata["announcement_id"] == ""
+    assert calls == list(documents)
+
+
 SHANGHAI_MIDNIGHT_MS = 1735660800000  # 2025-01-01 00:00:00 +08:00
 
 

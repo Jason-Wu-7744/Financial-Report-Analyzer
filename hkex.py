@@ -352,7 +352,7 @@ class HkexClient:
                     f"{int(date_match.group(3)):04d}-{int(date_match.group(2)):02d}-{int(date_match.group(1)):02d}"
                     if date_match else ""
                 )
-            identifier = str(raw.get("NEWS_ID") or raw.get("newsId") or "") or re.sub(r"\D", "", link)[-18:] or str(abs(hash(link)))
+            identifier = str(raw.get("NEWS_ID") or "").strip() or str(raw.get("newsId") or "").strip()
             results.append(
                 CninfoAnnouncement(
                     sec_code=code,
@@ -368,7 +368,15 @@ class HkexClient:
                 )
             )
         unique = {item.download_url: item for item in results}
-        ordered = sorted(unique.values(), key=lambda item: (item.announcement_date, item.announcement_id), reverse=True)
+        # Link digits can help order same-day filings but cannot uniquely identify a PDF.
+        ordered = sorted(
+            unique.values(),
+            key=lambda item: (
+                item.announcement_date,
+                item.announcement_id or re.sub(r"\D", "", item.adjunct_url)[-18:],
+            ),
+            reverse=True,
+        )
         dated = [item for item in ordered if report_title_year(item.title) is not None]
         if dated:
             return dated
@@ -430,7 +438,7 @@ class HkexClient:
         target_dir.mkdir(parents=True, exist_ok=True)
         pdf_path = target_dir / _safe_filename(
             f"{announcement.sec_code}_{announcement.sec_name}_{announcement.report_year}年"
-            f"{announcement.report_type}_{announcement.announcement_id}.pdf"
+            f"{announcement.report_type}_{announcement.cache_id}.pdf"
         )
         metadata_path = pdf_path.with_suffix(".cninfo.json")
         title_year = report_title_year(announcement.title)

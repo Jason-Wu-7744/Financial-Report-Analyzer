@@ -47,6 +47,14 @@ class CninfoAnnouncement:
     report_year: int = 0
     report_type: str = ""
 
+    @property
+    def cache_id(self) -> str:
+        """Keep revisions separate without inventing an official announcement ID."""
+        identifier = str(self.announcement_id or "")
+        if identifier.strip():
+            return identifier
+        return "url-" + hashlib.sha256(self.download_url.encode("utf-8")).hexdigest()[:20]
+
 
 @dataclass
 class CninfoDownloadRecord:
@@ -409,13 +417,9 @@ class CninfoClient:
             raise ValueError(f"{announcement.sec_code} 缺少报告期年份。")
         target_dir = self.cache_dir / "reports" / str(report_year) / report_type
         target_dir.mkdir(parents=True, exist_ok=True)
-        cache_id = str(announcement.announcement_id or "")
-        if not cache_id.strip():
-            # Keep the original and revised PDFs separate when CNINFO omits the ID.
-            cache_id = "url-" + hashlib.sha256(announcement.download_url.encode("utf-8")).hexdigest()[:20]
         filename = _safe_filename(
             f"{announcement.sec_code}_{announcement.sec_name}_"
-            f"{report_year}年{report_type}_{cache_id}.pdf"
+            f"{report_year}年{report_type}_{announcement.cache_id}.pdf"
         )
         pdf_path = target_dir / filename
         metadata_path = pdf_path.with_suffix(".cninfo.json")
